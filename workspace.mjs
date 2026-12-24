@@ -1,4 +1,4 @@
-import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-2'
+import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-3'
 
 export const MAX_TEXT = 32_000
 export const MAX_DRAFTS = 12

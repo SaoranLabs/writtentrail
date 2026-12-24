@@ -8,8 +8,8 @@
 <meta name="referrer" content="no-referrer">
 <title>WrittenTrail — Your words, your decisions.</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="./styles.css?v=20261224-2">
-<script type="module" src="./app.mjs?v=20261224-2"></script>
+<link rel="stylesheet" href="./styles.css?v=20261224-3">
+<script type="module" src="./app.mjs?v=20261224-3"></script>
 </head>
 <body>
 <header class="topbar">
@@ -141,9 +141,16 @@
       <div class="page-heading"><div><h1 id="history-heading">Draft history</h1><p class="muted">Real saved versions of your writing. Keep up to eight per draft; export a backup before older versions are replaced.</p></div><button class="button secondary" id="history-save">Save current version</button></div>
       <div class="content-grid"><section class="panel settings-panel"><h2>Your drafts</h2><div id="history-drafts" class="row-list"></div></section><section class="panel settings-panel"><h2>Saved versions</h2><p id="history-for" class="muted"></p><div id="history-list" class="row-list"></div></section></div>
       <section class="panel settings-panel recovery-section"><h2>Recovery and backups</h2><p class="muted">Local browser storage is not cloud sync. Export your workspace before changing devices or clearing browser data. Import copies without replacing current drafts, or restore an entire workspace after exporting your current work.</p><div id="recovery-list" class="row-list"></div><div class="page-actions"><button class="button secondary" id="history-export">Export backup</button><button class="button secondary" id="import-backup">Import copies</button><button class="button secondary" id="restore-backup">Restore workspace</button><input id="backup-file" type="file" accept=".json,application/json" hidden></div>
+        <details id="backup-text-panel" class="backup-text-panel"><summary>Backup text (if downloads are unavailable)</summary>
+          <p class="fineprint">Copy the unencrypted backup JSON and save it in a private local file. Copying alone does not save a file. Paste backup text here to import or restore; it is never sent to a server.</p>
+          <button id="backup-text-copy" class="button secondary" type="button">Copy workspace backup</button>
+          <label for="backup-text-input">Paste backup JSON</label><textarea id="backup-text-input" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Paste the complete backup text here"></textarea>
+          <div class="page-actions"><button id="backup-text-import" class="button secondary" type="button">Import pasted copies</button><button id="backup-text-restore" class="button secondary" type="button">Review pasted backup</button><button id="backup-text-clear" class="button tertiary" type="button">Clear pasted text</button></div>
+        </details>
         <div id="restore-preview" class="notice amber restore-preview" hidden aria-live="polite">
           <div><strong id="restore-title">Review the selected backup</strong><p id="restore-summary" class="fineprint"></p><p id="restore-status" class="fineprint"></p></div>
-          <div class="page-actions"><button id="restore-export-open" class="button secondary" type="button">Download current workspace</button><button id="restore-export-raw" class="button secondary" type="button" hidden>Download damaged record</button><button id="restore-commit" class="button primary" type="button" disabled>Restore selected backup</button><button id="restore-cancel" class="button tertiary" type="button">Cancel</button></div>
+          <div class="page-actions"><button id="restore-export-open" class="button secondary" type="button">Download current workspace</button><button id="restore-copy-open" class="button secondary" type="button">Copy current workspace backup</button><button id="restore-export-raw" class="button secondary" type="button" hidden>Download damaged record</button><button id="restore-copy-raw" class="button secondary" type="button" hidden>Copy damaged record</button></div>
+          <div class="page-actions"><button id="restore-commit" class="button primary" type="button" disabled>Restore selected backup</button><button id="restore-cancel" class="button tertiary" type="button">Cancel</button></div>
         </div></section>
     </section>
     <section id="settings-page" class="page" hidden aria-labelledby="settings-heading">

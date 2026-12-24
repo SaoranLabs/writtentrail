@@ -38,3 +38,5 @@ input[type=text],input[type=password],input:not([type]),textarea,select{border:1
 .clipboard-fallback{position:fixed;left:-2000px;top:0}
 .manual-warning{margin-top:10px;border-color:var(--amber);background:var(--amber-bg)}.manual-warning summary{font-weight:650;color:var(--amber)}
 .restore-preview{margin-top:14px;align-items:flex-start;flex-direction:column}.restore-preview .fineprint{margin:6px 0;overflow-wrap:anywhere}.restore-preview .page-actions{margin:4px 0}
+
+.backup-text-panel{margin-top:16px;padding:12px 0;border-top:1px solid var(--line);min-width:0}.backup-text-panel summary{cursor:pointer;font-size:13px;font-weight:650;color:var(--accent)}.backup-text-panel .fineprint{margin:9px 0}.backup-text-panel label{display:block;font-size:12px;font-weight:650;margin:12px 0 6px}.backup-text-panel textarea{width:100%;max-width:100%;font-family:monospace;font-size:12px;overflow-wrap:anywhere}.backup-text-panel .page-actions{margin-top:8px}.restore-preview .page-actions{width:100%;min-width:0}.restore-preview .button,.backup-text-panel .button{white-space:normal;text-align:center}

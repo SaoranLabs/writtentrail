@@ -1,5 +1,5 @@
-import { diffText } from './engine.mjs?v=20261224-2'
-import { sentenceRanges } from './sentences.mjs?v=20261224-2'
+import { diffText } from './engine.mjs?v=20261224-3'
+import { sentenceRanges } from './sentences.mjs?v=20261224-3'
 
 const wordSegmenter = typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'word' })

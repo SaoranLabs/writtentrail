@@ -1,11 +1,11 @@
-import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-2'
-import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-2'
-import { checkFidelity } from './fidelity.mjs?v=20261224-2'
-import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-2'
-import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-2'
+import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-3'
+import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-3'
+import { checkFidelity } from './fidelity.mjs?v=20261224-3'
+import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-3'
+import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-3'
 import { MAX_TEXT, MODES, uid, defaultWorkspace, validateImportedWorkspace, addDraft, removeDraft, updateDraft, checkpoint,
   restoreVersion, withProposal, comparison, decide, decideAll, allReviewed, workspaceKey, loadWorkspace,
-  saveWorkspace, saveRecoveryOnly, replaceDamagedPrimary, pruneOwnMatchingJournal, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-2'
+  saveWorkspace, saveRecoveryOnly, replaceDamagedPrimary, pruneOwnMatchingJournal, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-3'
 
 const $=id=>document.getElementById(id)
 const $$=selector=>Array.from(document.querySelectorAll(selector))
@@ -27,6 +27,7 @@ let storagePaused=false,damagedStorage=false,legacyRaw=null
 const manualBuffers=new Map()
 const passageSelections=new Map(), contextChoices=new Map()
 let backupMode='copies', contextLimit=25, backupReadId=0, pendingRestore=null
+let backupCopyGeneration=0, backupCopyJob=null
 let localAI=null,localStatusPending=false
 const authSignalKey='writtentrail.web.auth-event.v1'
 function broadcastAuth(userId){try{window.localStorage.setItem(authSignalKey,JSON.stringify({userId,stamp:uid()}))}catch{}}
@@ -60,7 +61,7 @@ function refreshRecoveryNotice(){
 }
 function pauseAfterStorageDeletion(){
   if(storagePaused||!workspace)return
-  cancelRestore();storagePaused=true;const wasRunning=!!request;request?.controller.abort();userEpoch++;request=null;saveTask=null
+  cancelRestore();clearBackupPaste(true);storagePaused=true;const wasRunning=!!request;request?.controller.abort();userEpoch++;request=null;saveTask=null
   if(wasRunning)requestStatus('Request stopped because browser storage was cleared. Your open draft is unchanged.',true)
   conflict=true;dirty=true
   status('Storage cleared — saving paused','error')
@@ -105,6 +106,8 @@ window.addEventListener('beforeunload',event=>{
   }
 })
 window.addEventListener('pagehide',event=>{
+  // Back-forward cache may preserve the DOM, including pasted private JSON.
+  cancelRestore();clearBackupPaste(true)
   if(!workspace||storagePaused)return
   if(!dirty){
     // Only a clean, departing tab can relinquish its matching journal;
@@ -138,7 +141,7 @@ window.addEventListener('storage',event=>{
   }
 })
 function clearPrivateUI(){
-  cancelRestore();manualBuffers.clear();passageSelections.clear();contextChoices.clear()
+  cancelRestore();clearBackupPaste(true);manualBuffers.clear();passageSelections.clear();contextChoices.clear()
   for(const id of ['original','manual-text','profile-edit-id','profile-name','profile-text','purpose','preserve'])$(id).value=''
   for(const id of ['check-highlight','criteria-list','diff-output','change-list','review-meta','history-list','history-drafts','profile-list','recovery-list','draft-select','profile','privacy-summary','request-status','review-status','check-freshness','highlight-label'])$(id).replaceChildren()
   for(const id of ['check-results','revision-results','workspace-alert'])setHidden(id,true)
@@ -208,7 +211,7 @@ $('sign-out').addEventListener('click',async()=>{
   if(session?.mode==='hosted')broadcastAuth(null);$('sign-out').disabled=false;workspace=null;session=null;key=null;checkRun=null;request=null;clearPrivateUI();showGate('Signed out. To reopen your local drafts, use your invitation code on this device.')
 })
 function goPage(page){
-  if(page!=='history'&&currentPage==='history')cancelRestore()
+  if(page!=='history'&&currentPage==='history'){cancelRestore();clearBackupPaste(true)}
   currentPage=page
   for(const id of ['workspace','history','settings','safety']){setHidden(id+'-page',page!==id);$('nav-'+id).classList.toggle('active',page===id);$('nav-'+id).setAttribute('aria-current',page===id?'page':'false')}
   if(page==='history')renderHistory()
@@ -320,7 +323,7 @@ function download(text,name,mime='text/plain;charset=utf-8'){
   const url=URL.createObjectURL(new Blob([text],{type:mime}));const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);try{a.click()}finally{a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}
 }
 function backupDownload(w=workspace,draftId=null){
-  try{download(serializeWorkspaceBackup(w,draftId?{draftId}:{}),'WrittenTrail-backup-'+(draftId?'draft-':'')+new Date().toISOString().slice(0,10)+'.json','application/json');return true}
+  try{download(serializeWorkspaceBackup(w,draftId?{draftId}:{}),'WrittenTrail-backup-'+(draftId?'draft-':'')+new Date().toISOString().slice(0,10)+'.json','application/json');toast('Backup download requested — verify the file in your browser downloads.');return true}
   catch(e){toast('Backup could not be exported. '+e.message);return false}
 }
 for(const id of ['backup-button','history-export','settings-export','safety-export'])$(id).addEventListener('click',()=>backupDownload())
@@ -424,7 +427,7 @@ async function refreshLocalAI(){
   localStatusPending=true
   renderAI()
   try{
-    localAI??=await import('./local-ai.mjs?v=20261224-2')
+    localAI??=await import('./local-ai.mjs?v=20261224-3')
     const availability=await localAI.getLocalAIStatus()
     if(!availability||typeof availability.available!=='boolean'||typeof availability.message!=='string')throw Error('Invalid status')
     session.ai=availability
@@ -650,27 +653,43 @@ function renderHistory(){
   }catch{recovery.append(node('p','muted','Recovery records could not be read.'))}
 }
 $('recover-button').addEventListener('click',()=>goPage('history'))
+// Clipboard backup operations are explicitly requested by a user. Never read
+// the clipboard, and never count an unresolved or stale copy as protection.
+function clearBackupPaste(close=false){
+  $('backup-text-input').value=''
+  if(close)$('backup-text-panel').open=false
+}
 function cancelRestore(message=''){
-  backupReadId++;pendingRestore=null;setHidden('restore-preview',true)
-  $('restore-commit').disabled=true
+  backupReadId++;backupCopyGeneration++;pendingRestore=null
+  renderRestorePreview()
   if(message)toast(message)
 }
 function renderRestorePreview(){
   const p=pendingRestore
+  $('backup-text-copy').disabled=!!backupCopyJob
   setHidden('restore-preview',!p)
-  if(!p)return
+  if(!p){$('restore-commit').disabled=true;return}
+  const copying=backupCopyJob?.restore===p
   $('restore-title').textContent='Restore '+p.next.drafts.length+' draft(s) from '+p.name
   $('restore-summary').textContent='This replaces the open workspace, including current drafts, versions, writing profiles and settings. Imported AI proposals and incompatible decisions need fresh manual review.'
-  setHidden('restore-export-raw',p.damagedRaw===null)
-  $('restore-export-raw').disabled=p.rawDownloaded||p.committing
-  $('restore-export-open').disabled=p.exportedWorkspace===workspace||p.committing
+  setHidden('restore-export-raw',p.damagedRaw===null);setHidden('restore-copy-raw',p.damagedRaw===null)
+  // An anchor click requests a download, but cannot verify that the browser
+  // saved it. Always keep protective downloads retryable until committing.
+  $('restore-export-open').disabled=p.committing
+  $('restore-export-raw').disabled=p.committing
+  $('restore-copy-open').disabled=p.committing||!!backupCopyJob
+  $('restore-copy-raw').disabled=p.committing||!!backupCopyJob
+  $('restore-export-open').textContent=p.openDownloadRequested?'Download current workspace again':'Download current workspace'
+  $('restore-export-raw').textContent=p.rawDownloadRequested?'Download damaged record again':'Download damaged record'
+  $('restore-copy-open').textContent=p.openCopied?'Copy current workspace backup again':'Copy current workspace backup'
+  $('restore-copy-raw').textContent=p.rawCopied?'Copy damaged record again':'Copy damaged record'
   $('restore-cancel').disabled=p.committing
-  const ready=p.exportedWorkspace===workspace&&(p.damagedRaw===null||p.rawDownloaded)
-  $('restore-commit').disabled=!ready||p.committing
-  $('restore-status').textContent=p.committing?'Saving the validated backup…':ready?'Verify the downloaded backup file(s) before continuing. Your current work has not been replaced.':p.damagedRaw!==null?'Download both the current workspace and the damaged browser record before restoring.':'Download your current workspace first, then verify that the backup file exists before restoring.'
+  const ready=p.exportedWorkspace===workspace&&(p.damagedRaw===null||p.rawProtection)
+  $('restore-commit').disabled=!ready||p.committing||copying
+  $('restore-status').textContent=p.committing?'Saving the validated backup…':copying?'Copying backup text…':ready?('Workspace: '+(p.openProtection==='copied'?'text copied.':'download requested.')+(p.damagedRaw!==null?' Damaged record: '+(p.rawProtection==='copied'?'text copied.':'download requested.'):'')+' Verify every downloaded file and save any copied backup text privately. Copying alone does not save a file. Download or copy again if needed. Your current work has not been replaced.'):p.damagedRaw!==null?'Protect both the current workspace and damaged browser record. Download or copy each and save it privately before restoring.':'Download the current workspace or copy its backup text, then save it privately before restoring.'
 }
 function beginBackup(mode){
-  cancelRestore();backupMode=mode;$('backup-file').click()
+  cancelRestore();clearBackupPaste();backupMode=mode;$('backup-file').click()
 }
 $('import-backup').addEventListener('click',()=>beginBackup('copies'))
 $('restore-backup').addEventListener('click',()=>beginBackup('restore'))
@@ -678,19 +697,53 @@ $('restore-cancel').addEventListener('click',()=>cancelRestore())
 $('restore-export-open').addEventListener('click',()=>{
   const p=pendingRestore
   if(!p||p.committing)return
-  if(backupDownload(workspace)){p.exportedWorkspace=workspace;renderRestorePreview()}
+  if(backupDownload(workspace)){p.exportedWorkspace=workspace;p.openDownloadRequested=true;p.openProtection='download-requested';renderRestorePreview()}
 })
 $('restore-export-raw').addEventListener('click',()=>{
   const p=pendingRestore
   if(!p||p.committing||p.damagedRaw===null)return
-  try{download(p.damagedRaw,'WrittenTrail-recovery-record.json','application/json');p.rawDownloaded=true;renderRestorePreview()}
+  try{download(p.damagedRaw,'WrittenTrail-recovery-record.json','application/json');p.rawDownloadRequested=true;p.rawProtection='download-requested';renderRestorePreview();toast('Damaged record download requested — verify the file in your browser downloads.')}
   catch(e){toast('Damaged record could not be exported. '+e.message)}
 })
+async function copyBackupText(kind='workspace'){
+  if(backupCopyJob||!workspace||currentPage!=='history')return
+  const p=kind==='workspace'?null:pendingRestore
+  if(kind!=='workspace'&&(!p||p.committing||(kind==='raw'&&p.damagedRaw===null)))return
+  const captured=workspace,epoch=userEpoch,generation=backupCopyGeneration
+  let text
+  try{text=kind==='raw'?p.damagedRaw:serializeWorkspaceBackup(captured)}
+  catch(e){toast('Backup could not be copied. '+e.message);return}
+  const job={restore:p}
+  backupCopyJob=job;renderRestorePreview()
+  const current=()=>backupCopyJob===job&&generation===backupCopyGeneration&&epoch===userEpoch&&captured===workspace&&currentPage==='history'&&(!p||pendingRestore===p)
+  let copied=false
+  try{
+    try{await navigator.clipboard.writeText(text);copied=true}
+    catch{
+      // A rejected permission prompt can finish after the user leaves.
+      // In that case do not launch a second clipboard operation.
+      if(current()){
+        const field=document.createElement('textarea');field.value=text;field.className='clipboard-fallback';field.setAttribute('aria-label','Copy backup text');document.body.append(field)
+        try{field.select();copied=document.execCommand('copy')===true}catch{}finally{field.value='';field.remove()}
+      }
+    }
+    if(!current())return
+    if(!copied){toast('Backup text could not be copied. Try downloading instead.');return}
+    if(kind==='open'){p.exportedWorkspace=captured;p.openCopied=true;p.openProtection='copied'}
+    if(kind==='raw'){p.rawCopied=true;p.rawProtection='copied'}
+    toast('Backup text copied — save it privately. Copying alone does not save a file.')
+  }finally{
+    if(backupCopyJob===job){backupCopyJob=null;renderRestorePreview()}
+  }
+}
+$('backup-text-copy').addEventListener('click',()=>copyBackupText())
+$('restore-copy-open').addEventListener('click',()=>copyBackupText('open'))
+$('restore-copy-raw').addEventListener('click',()=>copyBackupText('raw'))
 $('restore-commit').addEventListener('click',async()=>{
   const p=pendingRestore
-  if(!p||p.committing||p.exportedWorkspace!==workspace||p.epoch!==userEpoch||(p.damagedRaw!==null&&!p.rawDownloaded))return
+  if(!p||p.committing||backupCopyJob?.restore===p||p.exportedWorkspace!==workspace||p.epoch!==userEpoch||(p.damagedRaw!==null&&!p.rawProtection))return
   if(storagePaused||!storage||!key||(conflict&&p.damagedRaw===null)){cancelRestore('Resolve the storage problem in History before restoring. Your open work is unchanged.');return}
-  if(!confirm('Have you verified the downloaded backup file(s)? Restore the selected workspace now?'))return
+  if(!confirm('Have you verified every requested download and saved every copied backup text privately as needed? Restore the selected workspace now?'))return
   p.committing=true;renderRestorePreview()
   const commit=()=>{
     if(pendingRestore!==p||p.epoch!==userEpoch||p.exportedWorkspace!==workspace||storagePaused)return
@@ -721,30 +774,47 @@ $('restore-commit').addEventListener('click',async()=>{
     else commit()
   }catch(e){if(pendingRestore===p){cancelRestore();toast('Restore failed. Browser storage lock unavailable. Your open work is unchanged.')}}
 })
+function prepareBackup(parsed,mode,name){
+  const valid=validateImportedWorkspace(parsed)
+  if(mode==='restore'){
+    if(!storage||!key||storagePaused||(conflict&&!damagedStorage))throw Error('Resolve the browser storage problem in History before restoring. Your open work is unchanged.')
+    if([...manualBuffers].some(([id,value])=>value.trim()&&value!==workspace.drafts.find(d=>d.id===id)?.proposal))throw Error('Compare or clear unsent manual suggestions before restoring so they can be included in your backup.')
+    let damagedRaw=null
+    if(damagedStorage){
+      const record=unreadableWorkspaceRecords(storage,key).find(r=>r.primary)
+      if(!record)throw Error('The damaged record changed. Reload the saved workspace before restoring.')
+      damagedRaw=record.raw
+    }
+    pendingRestore={next:restoreBackup(parsed),name,epoch:userEpoch,exportedWorkspace:null,damagedRaw,openProtection:null,rawProtection:null,openDownloadRequested:false,rawDownloadRequested:false,openCopied:false,rawCopied:false,committing:false}
+    clearBackupPaste();renderRestorePreview();$('restore-preview').scrollIntoView({block:'nearest'});return
+  }
+  const next=mergeBackup(workspace,parsed)
+  if(!confirm('Import '+valid.drafts.length+' draft(s) from this trusted backup as separate drafts? Your current work is not overwritten. Imported AI proposals and incompatible comparison decisions require fresh manual review.'))return
+  clearBackupPaste();workspace=next;checkRun=null;decisionUndo=[];passageSelections.clear();contextChoices.clear();scheduleSave();applyAppearance();renderWorkspace();renderHistory();renderSettings();savedNotice('Backup imported as copies; re-review imported proposals')
+}
 $('backup-file').addEventListener('change',async()=>{
   const file=$('backup-file').files?.[0],epoch=userEpoch,mode=backupMode,readId=++backupReadId,previous=workspace;$('backup-file').value='';if(!file)return
   try{
     if(file.size>MAX_BACKUP_BYTES)throw Error('This backup exceeds the 32 MiB import limit. Use separate draft backup files.')
     const parsed=JSON.parse(await file.text())
     if(epoch!==userEpoch||readId!==backupReadId||!workspace||workspace!==previous||currentPage!=='history')return
-    const valid=validateImportedWorkspace(parsed)
-    if(mode==='restore'){
-      if(!storage||!key||storagePaused||(conflict&&!damagedStorage))throw Error('Resolve the browser storage problem in History before restoring. Your open work is unchanged.')
-      if([...manualBuffers].some(([id,value])=>value.trim()&&value!==workspace.drafts.find(d=>d.id===id)?.proposal))throw Error('Compare or clear unsent manual suggestions before restoring so they can be included in your backup.')
-      let damagedRaw=null
-      if(damagedStorage){
-        const record=unreadableWorkspaceRecords(storage,key).find(r=>r.primary)
-        if(!record)throw Error('The damaged record changed. Reload the saved workspace before restoring.')
-        damagedRaw=record.raw
-      }
-      pendingRestore={next:restoreBackup(parsed),name:file.name||'backup',epoch,exportedWorkspace:null,damagedRaw,rawDownloaded:false,committing:false}
-      renderRestorePreview();$('restore-preview').scrollIntoView({block:'nearest'});return
-    }
-    const next=mergeBackup(workspace,parsed)
-    if(!confirm('Import '+valid.drafts.length+' draft(s) from this trusted backup as separate drafts? Your current work is not overwritten. Imported AI proposals and incompatible comparison decisions require fresh manual review.'))return
-    workspace=next;checkRun=null;decisionUndo=[];passageSelections.clear();contextChoices.clear();scheduleSave();applyAppearance();renderWorkspace();renderHistory();renderSettings();savedNotice('Backup imported as copies; re-review imported proposals')
+    prepareBackup(parsed,mode,file.name||'backup')
   }catch(e){if(epoch===userEpoch&&readId===backupReadId)toast('Import failed. '+e.message)}
 })
+function preparePastedBackup(mode){
+  if(currentPage!=='history'||!workspace)return
+  const text=$('backup-text-input').value
+  cancelRestore()
+  try{
+    if(!text.trim())throw Error('Paste a complete backup first.')
+    if(text.length>MAX_BACKUP_BYTES||new TextEncoder().encode(text).byteLength>MAX_BACKUP_BYTES)throw Error('This backup exceeds the 32 MiB import limit. Use separate draft backup files.')
+    prepareBackup(JSON.parse(text),mode,'pasted backup text')
+  }catch(e){toast('Import failed. '+e.message)}
+}
+$('backup-text-import').addEventListener('click',()=>preparePastedBackup('copies'))
+$('backup-text-restore').addEventListener('click',()=>preparePastedBackup('restore'))
+$('backup-text-clear').addEventListener('click',()=>{cancelRestore();clearBackupPaste()})
+$('backup-text-input').addEventListener('input',()=>{if(pendingRestore)cancelRestore();else backupReadId++})
 function applyAppearance(){
   const pref=workspace?.settings.theme||'system'
   document.documentElement.dataset.theme=pref==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):pref
