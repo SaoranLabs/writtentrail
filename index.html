@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en" data-theme="light" data-writtentrail-mode="site" spellcheck="false">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>WrittenTrail — Your words, your decisions.</title>
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./styles.css">
+<script type="module" src="./app.mjs"></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#workspace" aria-label="WrittenTrail workspace"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Written<span class="brand-trail">Trail</span></span></a>
+  <nav class="nav" aria-label="Main navigation">
+    <button class="nav-link active" id="nav-workspace" data-page="workspace" type="button">Workspace</button>
+    <button class="nav-link" id="nav-history" data-page="history" type="button">History</button>
+    <button class="nav-link" id="nav-settings" data-page="settings" type="button">Settings</button>
+  </nav>
+  <div class="account"><span class="save-status" id="save-status" role="status"><i class="status-dot"></i><span>Connecting…</span></span><span class="account-name" id="account-name"></span><button class="quiet-button" id="sign-out" hidden>Sign out</button></div>
+</header>
+<main>
+  <section id="gate" class="login-shell" aria-labelledby="gate-title" hidden>
+    <div class="login-card">
+      <span class="brand-mark large" aria-hidden="true"><i></i><i></i><i></i></span>
+      <h1 id="gate-title">Your writing, in your hands.</h1>
+      <p id="gate-message" class="muted">Enter your personal invitation code to open your private workspace.</p>
+      <form id="login-form" hidden>
+        <label for="invite-code">Invitation code</label>
+        <input id="invite-code" type="password" required maxlength="256" autocomplete="current-password" placeholder="Enter your code">
+        <button class="button primary wide" type="submit">Open workspace</button>
+      </form>
+      <p class="status-line" id="gate-status" role="alert"></p>
+      <button id="gate-retry" class="button secondary" hidden>Try again</button>
+      <p class="fineprint">Drafts stay in this browser. The website does not require an AI account or API key.</p>
+    </div>
+  </section>
+  <div id="authenticated-app" hidden>
+    <section id="workspace-page" class="page active" aria-label="Writing workspace">
+      <div class="page-top">
+        <div class="project-heading">
+          <label for="draft-select" class="small-label">Your drafts</label>
+          <div class="project-line"><select id="draft-select" aria-label="Select draft"></select><button id="new-draft" class="button secondary small">+ New</button></div>
+        </div>
+        <div class="page-actions"><button class="button tertiary" id="sample-button">Try example</button><button class="button secondary" id="import-button">Import text</button><button class="button secondary" id="backup-button">Export backup</button><input type="file" id="import-file" accept=".txt,.md,text/plain,text/markdown" hidden></div>
+      </div>
+      <div id="workspace-alert" role="alert" class="notice amber" hidden><span id="workspace-alert-text"></span><button class="button small secondary" id="recover-button">Recovery options</button></div>
+      <div class="studio">
+        <section class="panel editor-panel" aria-labelledby="original-heading">
+          <div class="panel-head">
+            <div class="panel-title"><span class="mini-mark origin"></span><h2 id="original-heading">Original draft</h2></div>
+            <button type="button" class="text-button" id="rename-draft">Rename</button>
+          </div>
+          <label class="visually-hidden" for="original">Original draft</label>
+          <textarea id="original" maxlength="32000" spellcheck="false" placeholder="Paste or start writing here. Your original stays yours."></textarea>
+          <div class="editor-foot"><span id="original-count">0 words · 0 characters</span><span>Original is never replaced automatically</span></div>
+          <div class="panel-bottom"><button class="button secondary small" id="save-version">Save version</button><button class="button tertiary small" id="copy-original">Copy original</button></div>
+        </section>
+        <section class="panel review-panel" aria-label="Writing tools">
+          <div class="tool-tabs" role="tablist" aria-label="Writing tools">
+            <button id="tab-checks" class="tool-tab active" role="tab" aria-controls="checks-view" aria-selected="true">Antonio Checks</button>
+            <button id="tab-revisions" class="tool-tab" role="tab" aria-controls="revision-view" aria-selected="false">Revisions</button>
+          </div>
+          <section id="checks-view" role="tabpanel" aria-labelledby="tab-checks">
+            <div class="tool-toolbar">
+              <div><h2>Review writing patterns</h2><p class="muted">Transparent findings against the 13 criteria, not an authorship verdict.</p></div>
+              <button id="run-checks" class="button primary">Run checks</button>
+            </div>
+            <div class="control-line"><label for="check-language">Text language</label><select id="check-language"><option value="en">English</option><option value="es">Spanish</option></select><span id="check-freshness" class="muted"></span></div>
+            <div id="check-empty" class="empty-state"><span class="empty-icon" aria-hidden="true">Aa</span><h3>Inspect your draft</h3><p>Run the checklist to see specific passages, counts and explanations.</p></div>
+            <div id="check-results" hidden>
+              <div class="review-summary"><div><strong id="finding-count">0</strong><span>pattern findings</span></div><div><strong id="coverage-count">—</strong><span>words analyzed</span></div><div><strong id="limited-count">0</strong><span>limited / unavailable</span></div></div>
+              <div class="section-label">Text evidence <span id="highlight-label" class="muted"></span></div>
+              <div id="check-highlight" class="reading-area compact-reading" tabindex="0"></div>
+              <div class="section-label">13 criteria <button id="clear-highlight" class="text-button">Clear highlight</button></div>
+              <div id="criteria-list" class="criteria-list"></div>
+              <p class="fineprint">A matching pattern can occur in genuine writing. Missing evidence stays unavailable, never a penalty or a claim about authorship.</p>
+            </div>
+          </section>
+          <section id="revision-view" role="tabpanel" aria-labelledby="tab-revisions" hidden>
+            <div class="tool-toolbar"><div><h2>Revise your draft</h2><p class="muted">Choose how much to change, then decide what to keep.</p></div></div>
+            <div class="mode-list" role="group" aria-label="Rewrite mode">
+              <button class="mode-button" data-mode="polish" aria-pressed="false"><strong>Polish</strong><span>Light edits · 15%</span></button>
+              <button class="mode-button active" data-mode="rephrase" aria-pressed="true"><strong>Rephrase</strong><span>Natural clarity · 40%</span></button>
+              <button class="mode-button" data-mode="deep" aria-pressed="false"><strong>Deep rewrite</strong><span>Structure &amp; flow · 70%</span></button>
+            </div>
+            <details class="options-panel"><summary>Rewrite settings</summary>
+              <div class="option-controls">
+                <div class="row-field"><label for="tone">Tone</label><select id="tone"><option value="clear">Clear</option><option value="formal">Formal</option><option value="casual">Casual</option><option value="sample">Match selected profile</option></select></div>
+                <div class="row-field"><label for="profile">Writing profile</label><select id="profile"><option value="">None — no sample used</option></select></div>
+                <div class="option-field"><label for="purpose">Instructions (optional)</label><textarea id="purpose" maxlength="600" rows="2" placeholder="What should the editor improve?"></textarea></div>
+                <div class="option-field"><label for="preserve">Keywords to preserve (one per line)</label><textarea id="preserve" maxlength="4000" rows="2" placeholder="Names, terms or exact phrases"></textarea></div>
+                <div class="option-field"><label class="checkbox-label"><input type="checkbox" id="custom-target"> Use custom rewrite percentage</label>
+                  <div class="slider-wrap"><input id="amount" type="range" min="0" max="100" step="1" aria-label="Target wording change"><output id="amount-label" for="amount">40%</output></div>
+                  <p class="fineprint">Wording change is measured after rewriting. Exact meaning matters more than reaching a target.</p>
+                </div>
+              </div>
+            </details>
+            <div class="rewrite-actions"><button class="button primary" id="generate">Generate revision</button><button class="button secondary" id="cancel" hidden>Cancel</button><button id="manual-open" class="button tertiary">Compare my own revision</button></div>
+            <div id="ai-notice" class="notice neutral"><span id="ai-status-text" role="status"></span><button class="button small tertiary" id="recheck-ai" type="button" hidden>Recheck AI</button></div>
+            <div id="request-status" class="status-line" role="status"></div>
+            <div id="manual-panel" class="manual-panel" hidden><label for="manual-text">Your suggested revision</label><textarea id="manual-text" rows="5" maxlength="32000" placeholder="Paste your revised version here."></textarea><button id="compare-manual" class="button secondary">Compare text</button></div>
+            <div id="revision-empty" class="empty-state slim"><span class="empty-icon diff-icon" aria-hidden="true"><i></i><i></i><i></i></span><h3>Every change is visible</h3><p>Generate a revision or compare your own revised text. Nothing changes until you accept it.</p></div>
+            <div id="revision-results" hidden>
+              <div id="stale-notice" class="notice amber" hidden>The original has changed since this comparison. Your earlier proposal is preserved. <button class="button small secondary" id="rebase">Compare against current draft</button></div>
+              <div class="review-meta" id="review-meta"></div>
+              <div class="legend"><span><i class="legend-dot kept"></i>Retained</span><span><i class="legend-dot removed"></i>Removed</span><span><i class="legend-dot added"></i>Added</span></div>
+              <div class="view-controls"><button class="text-button active" id="view-diff" aria-pressed="true">Show changes</button><button class="text-button" id="view-clean" aria-pressed="false">Accepted text</button><span id="review-count" class="muted"></span></div>
+              <div id="diff-output" class="reading-area diff-output" tabindex="0"></div>
+              <div class="decision-toolbar"><button id="accept-all" class="button secondary small">Accept all</button><button id="reject-all" class="button tertiary small">Reject all</button><button id="undo-decision" class="button tertiary small">Undo last</button></div>
+              <div id="change-list" class="change-list"></div>
+              <div class="result-footer"><p id="final-note" class="muted"></p><button class="button primary" id="copy-final">Copy final text</button><button class="button secondary" id="download-final">Download</button></div>
+            </div>
+          </section>
+        </section>
+      </div>
+    </section>
+    <section id="history-page" class="page" hidden aria-labelledby="history-heading">
+      <div class="page-heading"><div><h1 id="history-heading">Draft history</h1><p class="muted">Real saved versions of your writing. Restore a version without erasing your current work.</p></div><button class="button secondary" id="history-save">Save current version</button></div>
+      <div class="content-grid"><section class="panel settings-panel"><h2>Your drafts</h2><div id="history-drafts" class="row-list"></div></section><section class="panel settings-panel"><h2>Saved versions</h2><p id="history-for" class="muted"></p><div id="history-list" class="row-list"></div></section></div>
+      <section class="panel settings-panel recovery-section"><h2>Recovery and backups</h2><p class="muted">Local browser storage is not cloud sync. Export your workspace before changing devices or clearing browser data.</p><div id="recovery-list" class="row-list"></div><div class="page-actions"><button class="button secondary" id="history-export">Export backup</button><button class="button secondary" id="import-backup">Import backup</button><input id="backup-file" type="file" accept=".json,application/json" hidden></div></section>
+    </section>
+    <section id="settings-page" class="page" hidden aria-labelledby="settings-heading">
+      <div class="page-heading"><div><h1 id="settings-heading">Settings</h1><p class="muted">Control your writing experience and personal samples.</p></div></div>
+      <div class="content-grid">
+        <section class="panel settings-panel">
+          <h2>Writing profiles</h2><p class="muted">Saved in this browser. A selected sample is used by your browser’s on-device AI only when you request a revision.</p>
+          <div id="profile-list" class="row-list"></div>
+          <form id="profile-form" class="profile-form"><input id="profile-edit-id" type="hidden"><label for="profile-name">Profile name</label><input id="profile-name" maxlength="100" placeholder="e.g. My academic writing" required><label for="profile-text">Representative writing sample</label><textarea id="profile-text" maxlength="24000" rows="6" required placeholder="Paste a sample you wrote yourself."></textarea><div class="page-actions"><button class="button primary" type="submit">Save profile</button><button class="button tertiary" id="profile-cancel" type="button">Cancel</button></div></form>
+        </section>
+        <div class="settings-stack">
+          <section class="panel settings-panel"><h2>Appearance</h2><div class="row-field"><label for="theme">Theme</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div><div class="row-field"><label for="reading-size">Reading size</label><select id="reading-size"><option value="compact">Compact</option><option value="normal">Normal</option><option value="large">Large</option></select></div></section>
+          <section class="panel settings-panel"><h2>Privacy &amp; reliability</h2><div id="privacy-summary" class="muted"></div><p class="fineprint">WrittenTrail analyzes writing patterns, not authorship. The checker and comparison editor work without AI. The original draft stays unchanged even when an AI request fails.</p><button id="settings-export" class="button secondary">Export workspace backup</button></section>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+<footer class="site-footer">WrittenTrail <span>Made for thoughtful writing.</span></footer>
+<div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

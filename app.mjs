@@ -1,0 +1,517 @@
+import { reviewText, reviewHighlights } from './antonio.mjs'
+import { wordCount, rewriteChangePercent } from './review.mjs'
+import { MAX_TEXT, MODES, uid, defaultWorkspace, validateWorkspace, addDraft, removeDraft, updateDraft, checkpoint,
+  restoreVersion, withProposal, comparison, decide, decideAll, allReviewed, workspaceKey, loadWorkspace,
+  saveWorkspace, recoveryKeys, mergeBackup } from './workspace.mjs'
+
+const $=id=>document.getElementById(id)
+const $$=selector=>Array.from(document.querySelectorAll(selector))
+const node=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n}
+const btn=(label,fn,cls='button small secondary')=>{const b=node('button',cls,label);b.type='button';b.addEventListener('click',fn);return b}
+const setHidden=(id,hidden)=>{$(id).hidden=hidden}
+// Attachments can be rendered by an HTTPS document viewer rather than file:.
+// Only the self-contained build sets this marker. A hosted connection failure
+// must continue to show the private sign-in gate, not enter preview mode.
+const offline=document.documentElement.dataset.writtentrailPreview==='standalone'
+// This explicitly marked distribution is a browser-only Site, not a fallback
+// that circumvents the original application's authenticated server mode.
+const localSite=document.documentElement.dataset.writtentrailMode==='site'
+const tabId=uid()
+let session=null,storage=null,key=null,workspace=null,stamp=null,version=0,dirty=false,saveTask=null,conflict=false,userEpoch=0
+let currentPage='workspace',tool='checks',checkRun=null,focusedFinding=null,cleanView=false,decisionUndo=[],request=null,changeLimit=40
+let toastTimer,metricCache=null
+let localAI=null,localStatusPending=false
+const authSignalKey='writtentrail.web.auth-event.v1'
+function broadcastAuth(userId){try{window.localStorage.setItem(authSignalKey,JSON.stringify({userId,stamp:uid()}))}catch{}}
+function invalidateTab(message){
+  if(!workspace||session?.mode!=='hosted')return
+  saveNow()
+  // Preserve an unsaved/conflicting tab until the user exports it. Block
+  // all server actions when its identity no longer matches the cookie.
+  request?.controller.abort();userEpoch++;request=null;saveTask=null
+  if(dirty){session={...session,ai:{available:false,message}};status('Account changed — export backup','error');alertWorkspace(message+' Export this tab’s backup before closing.');$('sign-out').disabled=true;renderAI();return}
+  workspace=null;session=null;key=null;checkRun=null;clearPrivateUI();showGate(message)
+}
+const fmtDate=v=>new Date(v).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
+const active=()=>workspace?.drafts.find(d=>d.id===workspace.activeId)??workspace?.drafts[0]
+const update=(d)=>{workspace=updateDraft(workspace,d);scheduleSave()}
+function toast(message){const t=$('toast');t.textContent=message;t.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.hidden=true,3800)}
+function status(label,state='saved'){$('save-status').dataset.status=state;$('save-status').lastElementChild.textContent=label}
+function alertWorkspace(message){$('workspace-alert-text').textContent=message;setHidden('workspace-alert',false)}
+function requestStatus(message='',error=false){const e=$('request-status');e.textContent=message;e.classList.toggle('error',error)}
+function getStorage(){try{const s=window.localStorage;s.length;return s}catch{return null}}
+function cleanRedundantJournals(previous) {
+  if(!storage||!previous)return
+  try {
+    for(const journal of recoveryKeys(storage,key)){
+      if(journal.stamp===previous && journal.key!==key+'.recovery.'+tabId)storage.removeItem(journal.key)
+    }
+  }catch{}
+}
+function saveNow(){
+  if(!dirty||!workspace)return
+  if(!storage||!key){status('Not saved','error');alertWorkspace('Browser storage is unavailable. Export a backup to keep your work.');return}
+  if(conflict){
+    try{saveWorkspace(storage,key,tabId,workspace,stamp,version)}catch{}
+    status('Conflict — backup needed','error');return
+  }
+  try{
+    const previous=stamp
+    // Remove only copies that are identical to the already-saved shared workspace.
+    cleanRedundantJournals(previous)
+    const saved=saveWorkspace(storage,key,tabId,workspace,stamp,version)
+    if(!saved.ok){conflict=true;status('Conflict — backup needed','error');alertWorkspace('Another tab saved a different workspace. Your current changes have not replaced it. Export this copy or recover from History.');return}
+    stamp=saved.stamp;version=saved.version;dirty=false;status(offline?'Saved in preview':'Saved locally')
+  }catch(e){status('Not saved','error');alertWorkspace('Your work is still open, but browser storage could not save it. Export a backup now before closing.')}
+}
+function scheduleSave(){
+  dirty=true
+  if(conflict){saveNow();return}
+  status('Saving…','saving')
+  if(navigator.locks?.request && key){
+    const epoch=userEpoch,lockedKey=key
+    if(!saveTask)saveTask=navigator.locks.request(lockedKey,{mode:'exclusive'},()=>{if(epoch===userEpoch&&key===lockedKey)saveNow()}).catch(()=>{if(epoch===userEpoch&&key===lockedKey)saveNow()}).finally(()=>{if(epoch===userEpoch){saveTask=null;if(dirty&&!conflict&&storage&&$('save-status').dataset.status==='saving')saveNow()}})
+  }else saveNow()
+}
+window.addEventListener('pagehide',()=>saveNow())
+window.addEventListener('storage',event=>{
+  if(event.key===authSignalKey&&workspace&&session?.mode==='hosted'){
+    try{const change=JSON.parse(event.newValue);if(change.userId!==session.user.id)invalidateTab('The account changed in another tab. Enter your own invitation code to continue.')}catch{}
+    return
+  }
+  if(event.key===key&&workspace){
+    try{const latest=loadWorkspace(storage,key);if(latest.stamp!==stamp){
+      conflict=true;dirty=true;saveNow();status('Other tab edited','error')
+      alertWorkspace('Another tab changed this workspace. This tab keeps its own copy; export it before loading the saved version in History.')
+    }}catch{status('Storage changed','error')}
+  }
+})
+function clearPrivateUI(){
+  for(const id of ['original','manual-text','profile-edit-id','profile-name','profile-text','purpose','preserve'])$(id).value=''
+  for(const id of ['check-highlight','criteria-list','diff-output','change-list','review-meta','history-list','history-drafts','profile-list','recovery-list','draft-select','profile','privacy-summary','request-status','check-freshness','highlight-label'])$(id).replaceChildren()
+  for(const id of ['check-results','revision-results','manual-panel','workspace-alert'])setHidden(id,true)
+  $('original-count').textContent='0 words · 0 characters';$('history-for').textContent='';$('toast').hidden=true
+}
+function loadForUser(user){
+  metricCache=null;clearPrivateUI();storage=getStorage();key=workspaceKey(user.id);stamp=null;version=0;conflict=false;dirty=false;checkRun=null;focusedFinding=null;cleanView=false;decisionUndo=[];changeLimit=40
+  try{
+    const loaded=storage?loadWorkspace(storage,key):{workspace:defaultWorkspace(),stamp:null,version:0}
+    workspace=loaded.workspace;stamp=loaded.stamp;version=loaded.version
+    if(storage){
+      status(stamp?'Saved locally':'Ready to write')
+      const journals=recoveryKeys(storage,key).filter(x=>x.stamp!==stamp)
+      if(journals.length)alertWorkspace('Recovered copies are available in History if a previous tab was interrupted.')
+      else setHidden('workspace-alert',true)
+    }else{status('Not saved','error');alertWorkspace('Browser storage is unavailable. Export backups to avoid losing your work.')}
+  }catch(e){workspace=defaultWorkspace();conflict=true;status('Recovery needed','error');alertWorkspace('The saved workspace could not be read. Do not overwrite it; see History recovery and export the current draft.')}
+}
+async function api(path,options={}){
+  if(localSite)throw Error('This browser-only site has no remote writing service. Your draft is unchanged.')
+  const res=await fetch(path,{credentials:'same-origin',cache:'no-store',...options})
+  let data
+  try{data=await res.json()}catch{throw Error('The service returned an unreadable response. Your draft is unchanged.')}
+  if(!res.ok)throw Error(typeof data.error==='string'?data.error:typeof data.message==='string'?data.message:'The request could not be completed. Please try again.')
+  return data
+}
+function showGate(message,error=false){
+  setHidden('authenticated-app',true);setHidden('gate',false);$('gate-message').textContent=message
+  setHidden('login-form',error);setHidden('gate-retry',!error);$('gate-status').textContent=''
+  $$('.nav-link').forEach(b=>b.disabled=true);$('account-name').textContent='';setHidden('sign-out',true);status(error?'Offline':'Private access','saving')
+}
+function enter(s){
+  userEpoch++;saveTask=null;session=s
+  if(!s.authenticated||!s.user){showGate('Enter your personal invitation code to open your private workspace.');return}
+  setHidden('gate',true);setHidden('authenticated-app',false);$('account-name').textContent=s.user.name;setHidden('sign-out',s.mode!=='hosted')
+  $$('.nav-link').forEach(b=>b.disabled=false)
+  loadForUser(s.user);applyAppearance();renderWorkspace();renderSettings();goPage('workspace');goTool('checks')
+}
+async function connect(){
+  if(localSite){enter({authenticated:true,user:{id:'site-local',name:'This browser'},mode:'site',ai:{available:false,message:'Checking your browser’s on-device AI support…'}});void refreshLocalAI();return}
+  if(offline){enter({authenticated:true,user:{id:'preview-local',name:'Offline preview'},mode:'preview',ai:{available:false,message:'Offline preview — AI rewriting is unavailable.'}});return}
+  try{const s=await api('/api/session',{signal:AbortSignal.timeout(8000)});enter(s)}
+  catch(e){showGate('The connection could not be established. Check the service and try again.',true);$('gate-status').textContent=e.message}
+}
+$('login-form').addEventListener('submit',async e=>{
+  e.preventDefault()
+  const code=$('invite-code').value
+  const submit=e.target.querySelector('button');submit.disabled=true;$('gate-status').textContent='Opening workspace…'
+  try{const s=await api('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code}),signal:AbortSignal.timeout(10000)});$('invite-code').value='';if(s.authenticated&&s.mode==='hosted')broadcastAuth(s.user.id);enter(s)}
+  catch(error){$('gate-status').textContent=error.message}
+  finally{submit.disabled=false}
+})
+$('gate-retry').addEventListener('click',connect)
+$('sign-out').addEventListener('click',async()=>{
+  if(session?.mode!=='hosted')return
+  if(dirty)saveNow()
+  if(dirty){toast('Unsaved changes remain. Export a backup and resolve the storage issue before signing out.');goPage('history');return}
+  request?.controller.abort();userEpoch++;saveTask=null;setHidden('authenticated-app',true);$('sign-out').disabled=true
+  try{await api('/api/logout',{method:'POST',headers:{'Content-Type':'application/json','X-WrittenTrail-User':session.user.id},body:'{}',signal:AbortSignal.timeout(8000)})}
+  catch(e){setHidden('authenticated-app',false);$('sign-out').disabled=false;toast('Sign-out failed. Your work remains open.');return}
+  if(session?.mode==='hosted')broadcastAuth(null);$('sign-out').disabled=false;workspace=null;session=null;key=null;checkRun=null;request=null;clearPrivateUI();showGate('Signed out. To reopen your local drafts, use your invitation code on this device.')
+})
+function goPage(page){
+  currentPage=page
+  for(const id of ['workspace','history','settings']){setHidden(id+'-page',page!==id);$('nav-'+id).classList.toggle('active',page===id);$('nav-'+id).setAttribute('aria-current',page===id?'page':'false')}
+  if(page==='history')renderHistory()
+  if(page==='settings')renderSettings()
+}
+$$('.nav-link').forEach(b=>b.addEventListener('click',()=>workspace&&goPage(b.dataset.page)))
+document.querySelector('.brand').addEventListener('click',e=>{e.preventDefault();if(workspace)goPage('workspace')})
+function goTool(next){
+  tool=next
+  for(const id of ['checks','revisions']){
+    const b=$('tab-'+id);b.classList.toggle('active',next===id);b.setAttribute('aria-selected',String(next===id));b.tabIndex=next===id?0:-1
+  }
+  setHidden('checks-view',next!=='checks');setHidden('revision-view',next!=='revisions')
+}
+$('tab-checks').addEventListener('click',()=>goTool('checks'));$('tab-revisions').addEventListener('click',()=>goTool('revisions'))
+document.querySelector('.tool-tabs').addEventListener('keydown',e=>{
+  if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const next=e.key==='Home'?'checks':e.key==='End'?'revisions':tool==='checks'?'revisions':'checks';goTool(next);$('tab-'+next).focus()}
+})
+function renderCounts(){
+  const d=active()
+  if(!d)return
+  $('original-count').textContent=wordCount(d.original).toLocaleString()+' words · '+d.original.length.toLocaleString()+' characters'
+}
+function renderDraftSelect(){
+  $('draft-select').replaceChildren(...workspace.drafts.map(d=>{const opt=node('option','',d.title);opt.value=d.id;return opt}))
+  $('draft-select').value=active().id
+}
+function switchDraft(id){
+  if(!workspace.drafts.some(d=>d.id===id))return
+  workspace={...workspace,activeId:id};checkRun=null;focusedFinding=null;cleanView=false;decisionUndo=[];changeLimit=40
+  scheduleSave();renderWorkspace()
+}
+$('draft-select').addEventListener('change',()=>switchDraft($('draft-select').value))
+function renderWorkspace(){
+  if(!workspace)return
+  renderDraftSelect();$('original').value=active().original;renderCounts();renderOptions();renderChecks();renderRevision()
+  $('manual-text').value='';setHidden('manual-panel',true);requestStatus('')
+}
+$('original').addEventListener('input',()=>{
+  const d=active();if(!d)return
+  const v=$('original').value
+  if(v.length>MAX_TEXT){$('original').value=d.original;toast('The draft limit is 32,000 characters.');return}
+  const wasStale=d.proposal!==null&&d.basis!==d.original
+  update({...d,original:v,updatedAt:Date.now()})
+  renderCounts();if(checkRun){checkRun=null;renderChecks()}
+  if(d.proposal!==null&&wasStale!==(d.basis!==v))renderRevision()
+})
+$('new-draft').addEventListener('click',()=>{
+  try{workspace=addDraft(workspace,'Untitled draft');scheduleSave();checkRun=null;decisionUndo=[];renderWorkspace();$('original').focus()}
+  catch(e){toast(e.message)}
+})
+$('rename-draft').addEventListener('click',()=>{
+  const d=active();const title=prompt('Draft name',d.title)
+  if(title===null)return
+  if(!title.trim()||title.length>120){toast('Enter a name of up to 120 characters.');return}
+  update({...d,title:title.trim()});renderDraftSelect()
+})
+const example='The student council surveyed 48 students about the library opening hours. According to the survey, 31 students preferred a later closing time. According to the survey, most respondents studied after school. According to the survey, several students also used the library on Saturdays. The findings suggest that extending the hours could improve access, although staffing costs and demand need further review.\n\n“Access to a quiet study space matters,” one student explained. The council did not recommend changing the schedule until staff had been consulted.'
+$('sample-button').addEventListener('click',()=>{
+  if(active().original.trim()||active().proposal!==null){
+    try{workspace=addDraft(workspace,'Example draft',example)}catch(e){toast(e.message);return}
+  }else{workspace=updateDraft(workspace,{...active(),title:'Example draft',original:example,updatedAt:Date.now()})}
+  scheduleSave();checkRun=null;decisionUndo=[];renderWorkspace();goTool('checks');runChecks()
+})
+$('import-button').addEventListener('click',()=>$('import-file').click())
+$('import-file').addEventListener('change',async()=>{
+  const file=$('import-file').files?.[0],epoch=userEpoch;$('import-file').value='';if(!file)return
+  if(file.size>128000||!/\.(txt|md)$/i.test(file.name)){toast('Choose a TXT or Markdown file within the 32,000-character limit.');return}
+  try{const text=await file.text();if(epoch!==userEpoch||!workspace)return;if(!text.trim()||text.length>MAX_TEXT||text.includes('\u0000'))throw Error('The file is empty, too long, or not readable text.')
+    if(active().original.trim()||active().proposal!==null)workspace=addDraft(workspace,file.name.replace(/\.[^.]+$/,'').slice(0,120),text)
+    else workspace=updateDraft(workspace,{...active(),title:file.name.replace(/\.[^.]+$/,'').slice(0,120),original:text})
+    scheduleSave();checkRun=null;decisionUndo=[];renderWorkspace();toast('Text imported without replacing another draft.')
+  }catch(e){toast(e.message)}
+})
+function saveVersion(){
+  if(!active().original.trim()&&active().proposal===null){toast('Write something before saving a version.');return}
+  update(checkpoint(active(),'Manual checkpoint'));toast('Version saved.');if(currentPage==='history')renderHistory()
+}
+$('save-version').addEventListener('click',saveVersion);$('history-save').addEventListener('click',saveVersion)
+async function copyText(text){
+  try{await navigator.clipboard.writeText(text);toast('Copied.')}
+  catch{
+    const field=document.createElement('textarea');field.value=text;field.setAttribute('aria-label','Copy text');field.style.position='fixed';field.style.left='-2000px';document.body.append(field)
+    field.select();try{if(!document.execCommand('copy'))throw Error();toast('Copied.')}catch{toast('Clipboard unavailable. Use Download instead.')}finally{field.remove()}
+  }
+}
+$('copy-original').addEventListener('click',()=>copyText(active().original))
+function download(text,name,mime='text/plain;charset=utf-8'){
+  const url=URL.createObjectURL(new Blob([text],{type:mime}));const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000)
+}
+function backupDownload(w=workspace){
+  download(JSON.stringify(w,null,2),'WrittenTrail-backup-'+new Date().toISOString().slice(0,10)+'.json','application/json')
+}
+for(const id of ['backup-button','history-export','settings-export'])$(id).addEventListener('click',()=>backupDownload())
+function badgeClass(state){
+  const s=state.toLowerCase()
+  if(s.includes('partial'))return 'partial';if(s.includes('pattern')||s.includes('match found'))return 'pattern'
+  if(s.includes('none')||s.includes('measured')||s.includes('context'))return 'measured';return ''
+}
+function renderChecks(){
+  const d=active()
+  $('check-language').value=d.options.language
+  const valid=checkRun&&checkRun.text===d.original&&checkRun.language===d.options.language&&checkRun.id===d.id
+  setHidden('check-empty',!!valid);setHidden('check-results',!valid)
+  $('check-freshness').textContent=valid?'Up to date':''
+  if(!valid)return
+  const r=checkRun.result
+  $('finding-count').textContent=String(r.findings.filter(f=>f.kind==='pattern').length)
+  $('coverage-count').textContent=String(r.proseWords??r.words)
+  $('limited-count').textContent=String(r.checks.filter(c=>/limited|unavailable|not assessable/i.test(c.state)).length)
+  $('criteria-list').replaceChildren()
+  r.checks.forEach((check,i)=>{
+    const box=node('details','criterion');const summary=node('summary');summary.append(node('span','check-name',String(i+1).padStart(2,'0')+' · '+check.title),node('span','badge '+badgeClass(check.state),check.state));box.append(summary)
+    const body=node('div','criterion-body');body.append(node('p','',check.description),node('p','',check.reason))
+    if(check.key==='history'&&active().history.length){body.append(node('p','',active().history.length+' genuinely saved version(s) in this browser. They show saved text at specific points, not a complete record of how the work was written.'),btn('Open saved versions',()=>goPage('history'),'text-button'))}
+    for(const f of r.findings.filter(f=>f.key===check.key)){
+      body.append(btn(f.reason,()=>{focusedFinding=f.id;renderEvidence();$('highlight-label').textContent=check.title;const selected=$('check-highlight').querySelector('.focused');selected?.scrollIntoView({block:'nearest',behavior:'smooth'})},'finding-button'))
+    }
+    box.append(body);$('criteria-list').append(box)
+  })
+  renderEvidence()
+}
+function renderEvidence(){
+  if(!checkRun)return
+  const root=$('check-highlight');root.replaceChildren()
+  for(const seg of reviewHighlights(checkRun.text,checkRun.result.findings)){
+    if(!seg.ids.length){root.append(document.createTextNode(seg.text));continue}
+    const onlyContext=seg.ids.every(id=>checkRun.result.findings.find(f=>f.id===id)?.kind==='context');const mark=node('mark',(onlyContext?'context-mark ':'')+(seg.ids.includes(focusedFinding)?'focused':''),seg.text);root.append(mark)
+  }
+  if(!focusedFinding)$('highlight-label').textContent='All observed passages'
+}
+function runChecks(){
+  const d=active()
+  if(!d.original.trim()){toast('Add text to run the checks.');return}
+  try{checkRun={id:d.id,text:d.original,language:d.options.language,result:reviewText(d.original,{language:d.options.language})};focusedFinding=null;renderChecks()}
+  catch(e){toast(e.message)}
+}
+$('run-checks').addEventListener('click',runChecks)
+$('clear-highlight').addEventListener('click',()=>{focusedFinding=null;renderEvidence()})
+$('check-language').addEventListener('change',()=>{const d=active();update({...d,options:{...d.options,language:$('check-language').value}});checkRun=null;renderChecks()})
+function renderOptions(){
+  const d=active();if(!d)return
+  $$('.mode-button').forEach(b=>{const yes=b.dataset.mode===d.options.mode;b.classList.toggle('active',yes);b.setAttribute('aria-pressed',String(yes))})
+  $('custom-target').checked=d.options.custom;$('amount').value=String(d.options.amount);$('amount').disabled=!d.options.custom;$('amount-label').value=d.options.amount+'%';$('amount-label').textContent=d.options.amount+'%'
+  $('tone').value=d.options.tone;$('purpose').value=d.options.purpose;$('preserve').value=d.options.preserveTerms
+  $('profile').replaceChildren(...[{id:'',name:localSite?'None — no sample used':'None — no sample sent'},...workspace.profiles].map(p=>{const opt=node('option','',p.name);opt.value=p.id;return opt}))
+  $('profile').value=workspace.profiles.some(p=>p.id===d.options.profileId)?d.options.profileId:''
+  $('tone').querySelector('option[value=sample]').disabled=!$('profile').value
+  if(d.options.tone==='sample'&&!$('profile').value)$('tone').value='clear'
+  renderAI()
+}
+function setOptions(patch){const d=active();update({...d,options:{...d.options,...patch}});renderOptions()}
+$$('.mode-button').forEach(b=>b.addEventListener('click',()=>setOptions({mode:b.dataset.mode,custom:false,amount:MODES[b.dataset.mode]})))
+$('custom-target').addEventListener('change',()=>setOptions({custom:$('custom-target').checked,amount:$('custom-target').checked?active().options.amount:MODES[active().options.mode]}))
+$('amount').addEventListener('input',()=>setOptions({amount:Number($('amount').value)}))
+$('tone').addEventListener('change',()=>{const tone=$('tone').value;setOptions({tone,...(tone==='sample'?{}:{profileId:''})})})
+$('profile').addEventListener('change',()=>{const profileId=$('profile').value;setOptions({profileId,tone:profileId?'sample':active().options.tone==='sample'?'clear':active().options.tone})})
+for(const [id,name] of [['purpose','purpose'],['preserve','preserveTerms']])$(id).addEventListener('input',()=>{const d=active();update({...d,options:{...d.options,[name]:$(id).value}})})
+async function refreshLocalAI(){
+  if(!localSite||session?.mode!=='site'||localStatusPending||request)return
+  localStatusPending=true
+  renderAI()
+  try{
+    localAI??=await import('./local-ai.mjs')
+    const availability=await localAI.getLocalAIStatus()
+    if(!availability||typeof availability.available!=='boolean'||typeof availability.message!=='string')throw Error('Invalid status')
+    session.ai=availability
+  }catch{
+    session.ai={available:false,message:'On-device AI is unavailable in this browser right now. Antonio Checks and manual comparison are ready to use.'}
+  }finally{
+    localStatusPending=false;renderAI();renderSettings()
+  }
+}
+$('recheck-ai').addEventListener('click',()=>void refreshLocalAI())
+window.addEventListener('focus',()=>void refreshLocalAI())
+function renderAI(){
+  const d=active();if(!d)return
+  const ai=session?.ai||{}
+  $('ai-status-text').textContent=ai.message|| (ai.available?'AI service configured. Only the requested text and selected sample are sent.':'AI rewriting is not configured. Antonio Checks and manual comparisons are available.')
+  $('generate').textContent=request?'Working…':d.options.amount===0?'Keep original (0%)':localSite&&ai.setup?'Set up AI & generate':'Generate revision'
+  $('generate').disabled=!!request||(d.options.amount!==0&&(!ai.available||(localSite&&(!localAI||localStatusPending))))
+  setHidden('recheck-ai',!localSite);$('recheck-ai').disabled=!!request||localStatusPending
+  setHidden('cancel',!request);$('manual-open').disabled=!!request;$('compare-manual').disabled=!!request
+}
+$('generate').addEventListener('click',async()=>{
+  const d=active();if(!d.original.trim()){requestStatus('Add original text first.',true);return}
+  if(request)return
+  const options={...d.options};const profile=options.tone==='sample'?workspace.profiles.find(p=>p.id===options.profileId):null
+  if(options.amount===0){
+    update(withProposal(d,d.original,'ai',{rewriteAmount:{target:0,actual:0,status:'unchanged'},semantic:{status:'not-needed',note:'The text is unchanged.'},warnings:[]}));decisionUndo=[];cleanView=false;renderRevision();requestStatus('0% — original retained exactly.');return
+  }
+  if(!session?.ai?.available||(localSite&&(!localAI||localStatusPending))){requestStatus('AI rewriting is unavailable right now. You can still compare your own revision.',true);return}
+  saveNow();if(dirty){requestStatus('Save your workspace or export a backup before starting an AI request. Resolve any storage conflict in History.',true);return}
+  const controller=new AbortController()
+  request={controller,id:d.id,draft:d,source:d.original,proposal:d.proposal,updatedAt:d.updatedAt,epoch:userEpoch,userId:session.user.id};const ticket=request
+  renderAI();requestStatus(localSite&&session.ai.setup?'Preparing the browser’s on-device AI. This may require a model download. You may cancel at any time.':'Generating and checking your revision…')
+  const timeout=setTimeout(()=>controller.abort('timeout'),localSite&&session.ai.setup?600000:180000)
+  try{
+    const body={source:d.original,mode:options.mode,rewriteAmount:options.amount,tone:options.tone==='sample'&&!profile?'clear':options.tone,sample:profile?.text||'',purpose:options.purpose,preserveTerms:options.preserveTerms}
+    if(session.mode==='hosted'){
+      const latest=await api('/api/session',{signal:controller.signal})
+      if(ticket.epoch!==userEpoch||request!==ticket)return
+      if(!latest.authenticated||latest.user?.id!==ticket.userId){invalidateTab('Your private session has changed or expired. Sign in again to use AI.');return}
+    }
+    // Call browser model setup directly within the user's click; do not await
+    // a network request or another UI step before this user-initiated call.
+    const data=localSite?await localAI.rewriteLocally(body,{signal:controller.signal,onProgress:message=>{
+      if(request===ticket&&!controller.signal.aborted&&typeof message==='string')requestStatus(message)
+    }}):await api('/api/rewrite',{method:'POST',headers:{'Content-Type':'application/json','X-WrittenTrail-User':ticket.userId},body:JSON.stringify(body),signal:controller.signal})
+    if(ticket.epoch!==userEpoch||request!==ticket)return
+    controller.signal.throwIfAborted()
+    if(typeof data.text!=='string'||data.text.length>MAX_TEXT||!data.text.trim())throw Error('The service returned an invalid revision. Your draft was kept.')
+    if(data.semantic?.status!=='checked'&&!(data.semantic?.status==='not-needed'&&data.text===ticket.source))throw Error('The proposed revision did not include a completed meaning check. Your draft was kept.')
+    const current=workspace?.drafts.find(x=>x.id===ticket.id)
+    if(!current||current!==ticket.draft){
+      requestStatus('The draft changed while the request was running. No result was applied.',true);return
+    }
+    update(withProposal(current,data.text,'ai',data));decisionUndo=[];cleanView=false;changeLimit=40
+    if(active().id===current.id){renderRevision();requestStatus('Revision ready for your review. The original is unchanged.')}
+    else toast('A revision is ready in '+current.title+'.')
+  }catch(e){
+    if(ticket.epoch!==userEpoch||request!==ticket)return
+    if(controller.signal.aborted)requestStatus(controller.signal.reason==='timeout'?'The request timed out. Your draft is unchanged.':'Request cancelled. Your draft is unchanged.',true)
+    else requestStatus(e.message+' Your original is unchanged.',true)
+  }finally{clearTimeout(timeout);if(request===ticket){request=null;if(ticket.epoch===userEpoch){renderAI();void refreshLocalAI()}}}
+})
+$('cancel').addEventListener('click',()=>request?.controller.abort())
+$('manual-open').addEventListener('click',()=>{setHidden('manual-panel',!$('manual-panel').hidden);if(!$('manual-panel').hidden){$('manual-text').value=active().proposal??'';$('manual-text').focus()}})
+$('compare-manual').addEventListener('click',()=>{
+  const d=active(),value=$('manual-text').value
+  if(!d.original.trim()||!value.trim()){requestStatus('Add both the original and suggested text.',true);return}
+  try{update(withProposal(d,value,'manual',null));decisionUndo=[];changeLimit=40;cleanView=false;setHidden('manual-panel',true);requestStatus('Manual comparison ready. It has not been checked by an AI model.');renderRevision()}catch(e){requestStatus(e.message,true)}
+})
+function diffPart(container,part){
+  if(!part.edited){container.append(document.createTextNode(part.before));return}
+  if(part.before)container.append(node('del','',part.before))
+  if(part.after)container.append(node('ins','',part.after))
+}
+function choose(index,decision){
+  const d=active();const next=decide(d,index,decision)
+  if(next!==d){decisionUndo.push({...d.decisions});update(next);renderRevision()}
+}
+function bulk(decision){
+  const d=active();if(comparison(d).stale)return
+  decisionUndo.push({...d.decisions});update(decideAll(d,decision));renderRevision()
+}
+$('accept-all').addEventListener('click',()=>{if(confirm('Accept every proposed edit? Review the accepted text before copying.'))bulk('accepted')})
+$('reject-all').addEventListener('click',()=>bulk('rejected'))
+$('undo-decision').addEventListener('click',()=>{const prior=decisionUndo.pop();if(prior!==undefined){const d=active();update({...d,decisions:prior,updatedAt:Date.now()});renderRevision()}})
+$('rebase').addEventListener('click',()=>{
+  const d=active();if(!confirm('The original changed. Compare the existing proposal with the new original as a manual comparison? Earlier decisions will be reset, and a backup version is saved.'))return
+  update(withProposal(d,d.proposal,'manual',null));decisionUndo=[];cleanView=false;renderRevision()
+})
+$('view-diff').addEventListener('click',()=>{cleanView=false;renderRevision()})
+$('view-clean').addEventListener('click',()=>{cleanView=true;renderRevision()})
+function renderRevision(){
+  const d=active();if(!d)return;renderAI()
+  const exists=d.proposal!==null
+  setHidden('revision-empty',exists);setHidden('revision-results',!exists)
+  if(!exists)return
+  const r=comparison(d);setHidden('stale-notice',!r.stale)
+  const meta=$('review-meta');meta.replaceChildren()
+  const amount=d.review?.rewriteAmount
+  if(!metricCache||metricCache.basis!==d.basis||metricCache.proposal!==d.proposal)metricCache={basis:d.basis,proposal:d.proposal,percent:Number.isFinite(amount?.actual)?amount.actual:rewriteChangePercent(d.basis,d.proposal)}
+  const actual=metricCache.percent
+  const p=node('p');p.append(node('strong','',d.proposalKind==='ai'?'AI-assisted proposal':'Manual comparison'),document.createTextNode(amount?(' · Target '+amount.target+'% · Measured '+actual+'%'):(' · Measured wording change '+actual+'%')));meta.append(p)
+  if(d.proposalKind==='ai'){meta.append(node('p','',d.review?.semantic?.status==='checked'?'Meaning comparison completed; verify the proposed wording yourself.':'No material change requested.'));if(d.review?.semantic?.note)meta.append(node('p','',d.review.semantic.note))}
+  for(const warning of d.review?.warnings??[])meta.append(node('p','',warning))
+  $('review-count').textContent=r.count?r.accepted+' accepted · '+r.pending+' pending':'No edits'
+  $('view-diff').classList.toggle('active',!cleanView);$('view-clean').classList.toggle('active',cleanView);$('view-diff').setAttribute('aria-pressed',String(!cleanView));$('view-clean').setAttribute('aria-pressed',String(cleanView))
+  const output=$('diff-output');output.replaceChildren()
+  if(cleanView){output.textContent=r.final}
+  else for(const g of r.groups){
+    if(!g.edited){output.append(document.createTextNode(g.before));continue}
+    const span=node('span',g.decision==='pending'?'':g.decision+'-change');span.dataset.group=String(g.index)
+    for(const part of (g.parts||[g]))diffPart(span,part)
+    output.append(span)
+  }
+  $('accept-all').disabled=r.stale||!r.count;$('reject-all').disabled=r.stale||!r.count;$('undo-decision').disabled=r.stale||!decisionUndo.length
+  const list=$('change-list');list.replaceChildren()
+  const edits=r.groups.filter(g=>g.edited)
+  edits.slice(0,changeLimit).forEach((g,i)=>{
+    const card=node('div','change-card');const head=node('div','change-card-head')
+    head.append(btn('Change '+(i+1),()=>{cleanView=false;renderRevision();const selected=output.querySelector('[data-group="'+g.index+'"]');selected?.classList.add('selected-change');selected?.scrollIntoView({block:'nearest'})},'text-button'),node('span','badge '+(g.decision==='accepted'?'clear':g.decision==='pending'?'partial':''),g.decision==='pending'?'Needs review':g.decision));card.append(head)
+    const text=node('div','change-card-text')
+    if(g.before)text.append(node('del','',g.before))
+    if(g.after)text.append(node('ins','',g.after))
+    card.append(text)
+    const actions=node('div','page-actions')
+    const a=btn('Accept',()=>choose(g.index,'accepted'),'button small secondary');const b=btn('Reject',()=>choose(g.index,'rejected'),'button small tertiary');const c=btn('Reset',()=>choose(g.index,'pending'),'button small tertiary')
+    a.disabled=r.stale||g.decision==='accepted';b.disabled=r.stale||g.decision==='rejected';c.disabled=r.stale||g.decision==='pending';actions.append(a,b,c);card.append(actions);list.append(card)
+  })
+  if(edits.length>changeLimit)list.append(btn('Show '+Math.min(40,edits.length-changeLimit)+' more changes',()=>{changeLimit+=40;renderRevision()}))
+  $('final-note').textContent=r.stale?'Review this proposal against the current original first.':r.pending?r.pending+' changes still require your decision. Accepted text currently retains unreviewed original wording.':'All changes have been reviewed. The accepted text is ready to copy or download.'
+  $('copy-final').disabled=!allReviewed(d);$('download-final').disabled=!allReviewed(d)
+}
+$('copy-final').addEventListener('click',()=>{const d=active();if(allReviewed(d))copyText(comparison(d).final)})
+$('download-final').addEventListener('click',()=>{const d=active();if(allReviewed(d))download(comparison(d).final,(d.title.replace(/[^a-z0-9_-]+/gi,'-')||'draft')+'-final.txt')})
+function listItem(title,caption,actions=[]){const el=node('div','list-item');const left=node('div');left.append(node('strong','',title),node('p','',caption));const right=node('div','page-actions');right.append(...actions);el.append(left,right);return el}
+function renderHistory(){
+  if(!workspace)return
+  const d=active();$('history-drafts').replaceChildren(...workspace.drafts.map(item=>listItem(item.title,wordCount(item.original)+' words · '+fmtDate(item.updatedAt),[
+    btn(item.id===d.id?'Current':'Open',()=>{switchDraft(item.id);goPage('history')}),
+    btn('Remove',()=>{if(!confirm('Remove this draft from this browser? Export a backup first if you need it.'))return;workspace=removeDraft(workspace,item.id);checkRun=null;decisionUndo=[];scheduleSave();renderWorkspace();renderHistory()},'button small tertiary')
+  ])))
+  $('history-for').textContent=d.title+' · '+d.history.length+' saved versions'
+  $('history-list').replaceChildren(...d.history.map(h=>listItem(h.label,fmtDate(h.at)+' · '+wordCount(h.original)+' words',[
+    btn('Restore',()=>{if(confirm('Restore this version? Your current version will be saved first.')){update(restoreVersion(d,h.id));checkRun=null;decisionUndo=[];renderWorkspace();renderHistory();toast('Version restored.')}}),
+    btn('Download',()=>download(h.original,'draft-version.txt'),'button small tertiary')
+  ])))
+  if(!d.history.length)$('history-list').append(node('p','muted','No saved versions yet. Save a version before a major change.'))
+  const recovery=$('recovery-list');recovery.replaceChildren()
+  if(conflict){
+    recovery.append(listItem('Reload shared workspace','Export this tab’s copy first to reload the other saved workspace.',[btn('Export this copy',()=>backupDownload()),btn('Reload',()=>{
+      if(!confirm('After exporting this tab’s copy, reload the shared workspace?'))return
+      loadForUser(session.user);renderWorkspace();renderSettings();renderHistory()
+    })]))
+  }
+  try{
+    for(const journal of storage?recoveryKeys(storage,key).filter(x=>x.stamp!==stamp):[]){
+      recovery.append(listItem('Recovered browser copy',fmtDate(journal.at),[btn('Download backup',()=>backupDownload(journal.workspace)),btn('Remove copy',()=>{if(confirm('Remove this recovery copy?')){storage.removeItem(journal.key);renderHistory()}},'button small tertiary')]))
+    }
+  }catch{recovery.append(node('p','muted','Recovery records could not be read.'))}
+}
+$('recover-button').addEventListener('click',()=>goPage('history'))
+$('import-backup').addEventListener('click',()=>$('backup-file').click())
+$('backup-file').addEventListener('change',async()=>{
+  const file=$('backup-file').files?.[0],epoch=userEpoch;$('backup-file').value='';if(!file)return
+  try{
+    if(file.size>5_000_000)throw Error('This backup is too large.')
+    const parsed=JSON.parse(await file.text());if(epoch!==userEpoch||!workspace)return;const valid=validateWorkspace(parsed)
+    if(!confirm('Import '+valid.drafts.length+' draft(s) as separate drafts without overwriting your current workspace?'))return
+    workspace=mergeBackup(workspace,valid);scheduleSave();checkRun=null;decisionUndo=[];renderWorkspace();renderHistory();renderSettings();toast('Backup imported as new drafts.')
+  }catch(e){toast('Import failed. '+e.message)}
+})
+function applyAppearance(){
+  const pref=workspace?.settings.theme||'system'
+  document.documentElement.dataset.theme=pref==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):pref
+  const size=workspace?.settings.readingSize||'normal'
+  document.documentElement.style.setProperty('--reading',size==='large'?'19px':size==='compact'?'14px':'16px')
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change',applyAppearance)
+for(const [id,name] of [['theme','theme'],['reading-size','readingSize']])$(id).addEventListener('change',()=>{workspace={...workspace,settings:{...workspace.settings,[name]:$(id).value}};applyAppearance();scheduleSave()})
+function resetProfileForm(){$('profile-edit-id').value='';$('profile-name').value='';$('profile-text').value=''}
+function renderSettings(){
+  if(!workspace)return
+  $('theme').value=workspace.settings.theme;$('reading-size').value=workspace.settings.readingSize
+  const list=$('profile-list');list.replaceChildren(...workspace.profiles.map(p=>listItem(p.name,wordCount(p.text)+' words · local sample',[
+    btn('Edit',()=>{$('profile-edit-id').value=p.id;$('profile-name').value=p.name;$('profile-text').value=p.text;$('profile-name').focus()}),
+    btn('Delete',()=>{if(confirm('Delete this writing sample?')){workspace={...workspace,profiles:workspace.profiles.filter(x=>x.id!==p.id),drafts:workspace.drafts.map(d=>d.options.profileId===p.id?{...d,options:{...d.options,profileId:''}}:d)};scheduleSave();resetProfileForm();renderSettings();renderOptions()}},'button small tertiary')
+  ])))
+  if(!workspace.profiles.length)list.append(node('p','muted','No profiles yet. Add your own writing sample when you want a personal style.'))
+  $('privacy-summary').textContent=(session?.mode==='site'?'Drafts and writing samples are saved unencrypted in this browser profile only, not synced to the website or shared with other visitors. Anyone using the same browser profile may see them. Export a backup before changing devices or clearing browser data. When available, rewriting uses your browser’s on-device AI; it may need to download its model. ':session?.mode==='hosted'?'Your invitation controls access, but saved documents and samples live unencrypted in this browser, not in cloud storage. On a shared device, remove local browser data after exporting your backup. ':session?.mode==='preview'?'Offline preview. AI requests are disabled. Your browser may restrict storage for local files. ':'Local-only workspace. Your data is stored in this browser. ')+(session?.ai?.message||'AI is not configured.')
+}
+$('profile-cancel').addEventListener('click',resetProfileForm)
+$('profile-form').addEventListener('submit',e=>{
+  e.preventDefault()
+  const name=$('profile-name').value.trim(),text=$('profile-text').value,id=$('profile-edit-id').value
+  if(!name||!text.trim()||name.length>100||text.length>24000){toast('Enter a valid profile name and sample.');return}
+  if(!id&&workspace.profiles.length>=8){toast('A maximum of eight writing profiles is supported.');return}
+  const profile={id:id||uid(),name,text}
+  workspace={...workspace,profiles:id?workspace.profiles.map(p=>p.id===id?profile:p):[...workspace.profiles,profile]}
+  scheduleSave();resetProfileForm();renderSettings();renderOptions();toast('Writing profile saved.')
+})
+connect()
