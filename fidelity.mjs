@@ -186,13 +186,13 @@ function splitClaims(text) {
   if (text.slice(offset).trim()) clauses.push(text.slice(offset))
   return clauses
 }
-function anchorWords(clause) {
+function anchorWords(clause, ignoredWords = null) {
   // Explicit labels preserve the difference between "Group A" and "Group B",
   // which otherwise both tokenize to the same substantive word.
   const plain = normalized(clause.replace(linkPattern, ' ').replace(citationPattern, ' ').replace(quotePattern,' '))
   const labels = matches(plain, labelPattern).map(value => 'label:' + value.replace(/\s+/gu, ' '))
   const tokens = plain.match(/[\p{L}\p{M}]+/gu) ?? []
-  return new Set([...labels,...tokens.filter(token => token.length >= 3 && !anchorStop.has(token) &&
+  return new Set([...labels,...tokens.filter(token => token.length >= 3 && !anchorStop.has(token) && !ignoredWords?.has(token) &&
     !directionPairs.some(([,a,b]) => matches(token,a).length || matches(token,b).length) &&
     !matches(token,numberWordPattern).length)])
 }
@@ -203,19 +203,20 @@ function uniqueOwners(rows) {
   }
   return owners
 }
-function localClaimPairs(original, revision) {
+function localClaimPairs(original, revision, {ignoredWords=null,requireComplete=false} = {}) {
   const a=splitClaims(original), b=splitClaims(revision)
   if (a.length > 256 || b.length > 256) return null
-  const records = rows => rows.map(clause => ({clause,anchors:anchorWords(clause)}))
+  const records = rows => rows.map(clause => ({clause,anchors:anchorWords(clause,ignoredWords)}))
   const left = records(a), right = records(b)
   const l = uniqueOwners(left), r = uniqueOwners(right)
   const links = (rows, own, other) => rows.map((row,i) => new Set([...row.anchors].filter(word => own.get(word)===i && (other.get(word)??-1)>=0).map(word => other.get(word))))
   const forward = links(left,l,r), backward = links(right,r,l)
-  return forward.flatMap((targets,i) => {
+  const pairs = forward.flatMap((targets,i) => {
     if (targets.size !== 1) return []
     const j = [...targets][0]
     return backward[j].size === 1 && backward[j].has(i) ? [[left[i].clause,right[j].clause]] : []
   })
+  return requireComplete && (pairs.length < 2 || pairs.length !== a.length || pairs.length !== b.length) ? [] : pairs
 }
 function sameTally(left,right) {
   const a=tally(left), b=tally(right)
@@ -345,6 +346,15 @@ export function checkFidelity(original, revision, preserveTerms = '') {
   if (names.length > MAX_FIDELITY_TERMS) warnings.push('Too many possible names or acronyms to compare at once. Check shorter excerpts to review these details.')
   const nameChanges = keywordChanges(original, revision, names.slice(0,MAX_FIDELITY_TERMS))
   if (nameChanges.length) warnings.push(report('Possible names or acronyms changed', nameChanges.map(change => change.term)))
+  // Compare the attachment of names to claims independently of the names
+  // themselves. Matching on a swapped name would point to the wrong claim.
+  // Only consider complete reciprocal matches from other distinctive words;
+  // ambiguous splitting/merging or paraphrases need human review.
+  if (!nameChanges.length && names.length && names.length <= MAX_FIDELITY_TERMS) {
+    const ignoredWords = new Set(names.flatMap(name => normalized(name).match(/[\p{L}\p{M}]+/gu)??[]))
+    const matches = localClaimPairs(original, revision, {ignoredWords,requireComplete:true})
+    if (matches?.some(([a,b]) => keywordChanges(a,b,names).length)) warnings.push('Names or acronyms may be attached to a different claim.')
+  }
   warnings.push(...localRelationshipWarnings(original,revision))
   return warnings
 }

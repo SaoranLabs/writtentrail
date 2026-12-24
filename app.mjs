@@ -1,11 +1,11 @@
-import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-4'
-import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-4'
-import { checkFidelity } from './fidelity.mjs?v=20261224-4'
-import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-4'
-import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-4'
+import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-5'
+import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-5'
+import { checkFidelity } from './fidelity.mjs?v=20261224-5'
+import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-5'
+import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-5'
 import { MAX_TEXT, MODES, uid, defaultWorkspace, validateImportedWorkspace, addDraft, removeDraft, updateDraft, checkpoint,
   restoreVersion, withProposal, comparison, decide, decideAll, allReviewed, workspaceKey, loadWorkspace,
-  saveWorkspace, saveRecoveryOnly, replaceDamagedPrimary, pruneOwnMatchingJournal, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-4'
+  saveWorkspace, saveRecoveryOnly, replaceDamagedPrimary, pruneOwnMatchingJournal, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-5'
 
 const $=id=>document.getElementById(id)
 const $$=selector=>Array.from(document.querySelectorAll(selector))
@@ -445,7 +445,7 @@ async function refreshLocalAI(){
   localStatusPending=true
   renderAI()
   try{
-    localAI??=await import('./local-ai.mjs?v=20261224-4')
+    localAI??=await import('./local-ai.mjs?v=20261224-5')
     const availability=await localAI.getLocalAIStatus()
     if(!availability||typeof availability.available!=='boolean'||typeof availability.message!=='string')throw Error('Invalid status')
     session.ai=availability
