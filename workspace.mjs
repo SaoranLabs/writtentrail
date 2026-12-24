@@ -1,4 +1,4 @@
-import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-5'
+import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-6'
 
 export const MAX_TEXT = 32_000
 export const MAX_DRAFTS = 12
@@ -117,7 +117,11 @@ function cleanRevision(x) {
   if(!x||!isText(x.original))return null
   const proposal=isText(x.proposal)&&isText(x.basis)?x.proposal:null
   const currentPlan=x.reviewPlanVersion===REVIEW_PLAN_VERSION
-  const decisionFingerprint=currentPlan&&typeof x.decisionFingerprint==='string'&&/^[0-9a-f]{16}$/.test(x.decisionFingerprint)?x.decisionFingerprint:null
+  // Version 2 already stored exact group fingerprints. Preserve manual
+  // decisions only if v3 recomputes the identical plan (checked below).
+  // Older AI receipts/decisions need fresh review under changed safeguards.
+  const compatibleManual=x.reviewPlanVersion===2&&x.proposalKind!=='ai'
+  const decisionFingerprint=(currentPlan||compatibleManual)&&typeof x.decisionFingerprint==='string'&&/^[0-9a-f]{16}$/.test(x.decisionFingerprint)?x.decisionFingerprint:null
   const rawDecisions=cleanDecisions(x.decisions)
   const normalized={original:x.original,proposal,basis:proposal===null?null:x.basis,proposalKind:proposal===null?null:(x.proposalKind==='ai'?'ai':'manual'),
     review:proposal!==null&&currentPlan?cleanReview(x.review,x.basis,proposal):null,decisions:proposal===null||!decisionFingerprint?{}:rawDecisions,

@@ -8,8 +8,8 @@
 <meta name="referrer" content="no-referrer">
 <title>WrittenTrail — Your words, your decisions.</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="./styles.css?v=20261224-5">
-<script type="module" src="./app.mjs?v=20261224-5"></script>
+<link rel="stylesheet" href="./styles.css?v=20261224-6">
+<script type="module" src="./app.mjs?v=20261224-6"></script>
 </head>
 <body>
 <header class="topbar">
@@ -68,13 +68,13 @@
           </div>
           <section id="checks-view" role="tabpanel" aria-labelledby="tab-checks">
             <div class="tool-toolbar">
-              <div><h2>Review writing patterns</h2><p class="muted">Transparent findings against the 13 criteria, not an authorship verdict.</p></div>
+              <div><h2>Review writing patterns</h2><p class="muted">13 criteria: 9 available for text and context review, 4 unavailable. Findings are not an authorship verdict.</p></div>
               <button id="run-checks" class="button primary">Run checks</button>
             </div>
             <div class="control-line"><label for="check-language">Text language</label><select id="check-language"><option value="en">English</option><option value="es">Spanish</option></select><span id="check-freshness" class="muted"></span></div>
             <div id="check-empty" class="empty-state"><span class="empty-icon" aria-hidden="true">Aa</span><h3>Inspect your draft</h3><p>Run the checklist to see specific passages, counts and explanations.</p></div>
             <div id="check-results" hidden>
-              <div class="review-summary"><div><strong id="finding-count">0</strong><span>displayed patterns</span></div><div><strong id="coverage-count">—</strong><span>words analyzed</span></div><div><strong id="limited-count">0</strong><span>limited / unavailable</span></div></div>
+              <div class="review-summary"><div><strong id="finding-count">0</strong><span>displayed patterns</span></div><div><strong id="coverage-count">—</strong><span>prose words counted</span></div><div><strong id="limited-count">0</strong><span>limited / unavailable</span></div></div>
               <div class="section-label">Text evidence <span id="highlight-label" class="muted"></span></div>
               <div id="check-highlight" class="reading-area compact-reading" tabindex="0"></div>
               <details class="options-panel context-panel" id="context-panel"><summary id="context-summary">Context review</summary><div class="option-controls">
@@ -108,7 +108,7 @@
                 <div class="option-field"><label for="preserve">Keywords to preserve (one per line)</label><textarea id="preserve" maxlength="4000" rows="2" placeholder="Names, terms or exact phrases"></textarea></div>
                 <div class="option-field"><label class="checkbox-label"><input type="checkbox" id="custom-target"> Use custom rewrite percentage</label>
                   <div class="slider-wrap"><input id="amount" type="range" min="0" max="100" step="1" aria-label="Target wording change"><output id="amount-label" for="amount">40%</output></div>
-                  <p class="fineprint">Target applies to the passage, using word-level edit distance. Actual measured change may differ. Meaning matters more than the target.</p>
+                  <p class="fineprint">Target applies to the passage, using word-level edit distance (including punctuation inside words and numbers). Actual measured change may differ. Meaning matters more than the target.</p>
                 </div>
               </div>
             </details>
@@ -139,7 +139,7 @@
       </div>
     </section>
     <section id="history-page" class="page" hidden aria-labelledby="history-heading">
-      <div class="page-heading"><div><h1 id="history-heading">Draft history</h1><p class="muted">Real saved versions of your writing. Keep up to eight per draft; export a backup before older versions are replaced.</p></div><button class="button secondary" id="history-save">Save current version</button></div>
+      <div class="page-heading"><div><h1 id="history-heading">Draft history</h1><p class="muted">Saved versions of your writing. Keep up to eight per draft; export a backup before older versions are replaced. Individual draft backups include its linked writing profile, if any; workspace backups contain all profiles.</p></div><button class="button secondary" id="history-save">Save current version</button></div>
       <div class="content-grid"><section class="panel settings-panel"><h2>Your drafts</h2><div id="history-drafts" class="row-list"></div></section><section class="panel settings-panel"><h2>Saved versions</h2><p id="history-for" class="muted"></p><div id="history-list" class="row-list"></div></section></div>
       <section class="panel settings-panel recovery-section"><h2>Recovery and backups</h2><p class="muted">Local browser storage is not cloud sync. Export your workspace before changing devices or clearing browser data. Choose a WrittenTrail JSON backup to import copies or restore an entire workspace after exporting your current work. The file is read locally, never uploaded.</p><div id="recovery-list" class="row-list"></div><div class="page-actions"><button class="button secondary" id="history-export">Export backup</button><button class="button secondary" id="import-backup">Import copies</button><button class="button secondary" id="restore-backup">Restore workspace</button><input id="backup-file" type="file" hidden></div>
         <details id="backup-text-panel" class="backup-text-panel"><summary>Backup text (if downloads are unavailable)</summary>
@@ -158,7 +158,7 @@
       <div class="page-heading"><div><h1 id="settings-heading">Settings</h1><p class="muted">Control your writing experience and personal samples.</p></div></div>
       <div class="content-grid">
         <section class="panel settings-panel">
-          <h2>Writing profiles</h2><p class="muted">Saved in this browser. A selected sample is used by your browser’s on-device AI only when you request a revision.</p>
+          <h2>Writing profiles</h2><p class="muted">Saved in this browser when you select Save profile. A selected sample is used by your browser’s on-device AI only when you request a revision.</p>
           <div id="profile-list" class="row-list"></div>
           <form id="profile-form" class="profile-form"><input id="profile-edit-id" type="hidden"><label for="profile-name">Profile name</label><input id="profile-name" maxlength="100" placeholder="e.g. My academic writing" required><label for="profile-text">Representative writing sample</label><textarea id="profile-text" maxlength="24000" rows="6" required placeholder="Paste a sample you wrote yourself."></textarea><div class="page-actions"><button class="button primary" type="submit">Save profile</button><button class="button tertiary" id="profile-cancel" type="button">Cancel</button></div></form>
         </section>

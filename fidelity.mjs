@@ -11,6 +11,16 @@ const MAX_FIDELITY_TERMS = 128
 const quantityUnits = 'dollars?|dólares?|dólar|euros?|pounds?|pesos?|yen|usd|eur|mxn|cad|gbp|jpy|kilograms?|kilogramos?|kg|grams?|gramos?|g|milligrams?|miligramos?|mg|tonnes?|tons?|toneladas?|lbs?|ounces?|onzas?|oz|kilomet(?:er|re)s?|kilómetros?|km|centimet(?:er|re)s?|centímetros?|cm|millimet(?:er|re)s?|milímetros?|mm|met(?:er|re)s?|metros?|m|miles?|millas?|lit(?:er|re)s?|litros?|ml|millilit(?:er|re)s?|mililitros?|l|hours?|horas?|hrs?|minutes?|minutos?|mins?|seconds?|segundos?|secs?|days?|días?|weeks?|semanas?|months?|meses?|years?|años?|degrees?|grados?|°[cf]|%|percent|por ciento'
 const tokenExact = patterns => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])(?:${patterns})(?![\\p{L}\\p{M}\\p{N}_])`, 'giu')
 const numberWordPattern = tokenExact(numberWords)
+// Weekdays are factual details, including the lower-case Spanish spellings
+// that the proper-name heuristic misses. Canonicalize spelling and case.
+const weekdayAliases = new Map([
+  ['monday','monday'],['lunes','monday'],['tuesday','tuesday'],['martes','tuesday'],
+  ['wednesday','wednesday'],['miércoles','wednesday'],['miercoles','wednesday'],
+  ['thursday','thursday'],['jueves','thursday'],['friday','friday'],['viernes','friday'],
+  ['saturday','saturday'],['sábado','saturday'],['sabado','saturday'],
+  ['sunday','sunday'],['domingo','sunday'],
+])
+const weekdayPattern = tokenExact([...weekdayAliases.keys()].join('|'))
 const quantityPattern = new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])((?:[+−-]?\\p{Nd}+(?:[.,:]\\p{Nd}+)*)|(?:${numberWords}))[ \\u00a0\\u202f]*(${quantityUnits})(?![\\p{L}\\p{M}\\p{N}_])`, 'giu')
 const unitAliases = new Map(Object.entries({ dollars:'dollar', 'dólar':'dollar', 'dólares':'dollar', euros:'euro', pesos:'peso', pounds:'pound', kilograms:'kg', kilogram:'kg', kilogramos:'kg', kilogramo:'kg', grams:'g', gram:'g', gramos:'g', gramo:'g', milligrams:'mg', milligram:'mg', miligramos:'mg', miligramo:'mg', hours:'hour', hora:'hour', horas:'hour', hr:'hour', hrs:'hour', minutes:'minute', minuto:'minute', minutos:'minute', min:'minute', mins:'minute', seconds:'second', segundo:'second', segundos:'second', sec:'second', secs:'second', days:'day', 'día':'day', 'días':'day', weeks:'week', semana:'week', semanas:'week', months:'month', mes:'month', meses:'month', years:'year', año:'year', años:'year', percent:'%', 'por ciento':'%' }))
 const negationPattern = tokenExact("not|no|never|neither|nor|without|cannot|nunca|jamás|ni|sin|tampoco|ningún|ninguna|ninguno|ningunas|ningunos|[\\p{L}]+n['’]t")
@@ -38,6 +48,7 @@ function semanticMarkers(text) {
   return {
     quantities: quantitySignatures(plain),
     numberWords: matches(plain, numberWordPattern).map(normalized),
+    weekdays: matches(normalized(plain), weekdayPattern).map(day=>weekdayAliases.get(day)),
     negations: matches(plain, negationPattern).map(() => 'negative expression'),
     modalities: modality.flatMap(([kind, pattern]) => matches(plain, pattern).map(() => kind)),
   }
@@ -151,9 +162,25 @@ const directionPairs = [
     tokenExact('worsen|worsens|worsened|worsening|empeora|empeoró|empeoraron')],
   ['above/below threshold', tokenExact('greater than|more than|higher than|above|at least|mayor que|más de|más que|al menos|por encima de'),
     tokenExact('less than|lower than|fewer than|below|at most|menor que|menos de|menos que|como máximo|por debajo de')],
+  // Finite contrast sets. In particular, before and after stay on the same
+  // side so equivalent reversed constructions ("A before B"/"B after A")
+  // remain possible; the relation-key check already detects actual reversals.
+  ['timing phase (before/after versus during)', tokenExact('before|after|prior to|following|antes(?: de| del)?|después(?: de| del)?|posterior a|previo a|previa a'),
+    tokenExact('during|throughout|durante|a lo largo de')],
+  ['solubility', tokenExact('soluble|solubles|dissolvable|disuelve|disuelven|dissolves?|dissolved'),
+    tokenExact('insoluble|insolubles|undissolvable')],
+  // The same words mean something different in law, finance and medicine.
+  // Require explicit battery context in both passages before comparing charge.
+  ['battery charge', tokenExact('charged|recharged|cargad[oa]s?|recargad[oa]s?'),
+    tokenExact('depleted|discharged|drained|flat|agotad[oa]s?|descargad[oa]s?'), tokenExact('battery|batteries|baterías?|baterias?')],
+  ['strength of evidence', tokenExact('suggest|suggests|suggested|suggesting|sugiere|sugieren|sugirió|sugirieron|sugerir'),
+    tokenExact('prove|proves|proved|proving|proven|demonstrate|demonstrates|demonstrated|demuestra|demuestran|demostró|demostraron|demostrar')],
+  ['association/causation', tokenExact('associations?|correlations?|correlated|correlates?|asociación|asociaciones|correlación|correlaciones|correlacionad[oa]s?'),
+    tokenExact('causation|causality|causal|causes?|caused|causality|causalidad|caus[ao]|causan|causó|causaron|causad[oa]s?')],
 ]
 const directionalSignals = (text, positive, negative) => [matches(text, positive).length, matches(text, negative).length]
-function oppositeDirection(before, after, positive, negative) {
+function oppositeDirection(before, after, positive, negative, context=null) {
+  if (context && (!matches(before,context).length || !matches(after,context).length)) return false
   const [a,b] = directionalSignals(before, positive, negative)
   const [c,d] = directionalSignals(after, positive, negative)
   return (a > c && b < d) || (a < c && b > d)
@@ -193,6 +220,7 @@ function anchorWords(clause, ignoredWords = null) {
   const labels = matches(plain, labelPattern).map(value => 'label:' + value.replace(/\s+/gu, ' '))
   const tokens = plain.match(/[\p{L}\p{M}]+/gu) ?? []
   return new Set([...labels,...tokens.filter(token => token.length >= 3 && !anchorStop.has(token) && !ignoredWords?.has(token) &&
+    !matches(token,weekdayPattern).length &&
     !directionPairs.some(([,a,b]) => matches(token,a).length || matches(token,b).length) &&
     !matches(token,numberWordPattern).length)])
 }
@@ -267,18 +295,19 @@ function localRelationshipWarnings(original,revision) {
   const warnings = new Set()
   // Opposite markers are only a reason to check, not a determination of
   // altered meaning; a legitimate active/passive rewrite can require review.
-  for (const [category,positive,negative] of directionPairs) {
-    if (oppositeDirection(original,revision,positive,negative)) warnings.add('Opposite direction wording may have changed a claim: '+category+'.')
+  for (const [category,positive,negative,context] of directionPairs) {
+    if (oppositeDirection(original,revision,positive,negative,context)) warnings.add('Opposite direction wording may have changed a claim: '+category+'.')
   }
   const pairs = localClaimPairs(original,revision)
   if (pairs===null) warnings.add('Local claim comparison exceeded its size limit. Compare shorter excerpts.')
   for (const [before,after] of pairs??[]) {
     const a=details(before), b=details(after), x=semanticMarkers(before), y=semanticMarkers(after)
     if (!sameTally(a.numbers,b.numbers)||!sameTally(x.quantities,y.quantities)||!sameTally(x.numberWords,y.numberWords)) warnings.add('Numbers or quantities may be attached to a different claim.')
+    if (!sameTally(x.weekdays,y.weekdays)) warnings.add('A weekday may be attached to a different claim.')
     if (!sameTally(a.citations,b.citations)||!sameTally(a.quotes,b.quotes)) warnings.add('Citations or quoted text may be attached to a different claim.')
     if (!sameTally(x.negations,y.negations)) warnings.add('Negation may be attached to a different claim.')
     if (!sameTally(x.modalities,y.modalities)) warnings.add('Uncertainty or obligation may be attached to a different claim.')
-    for (const [category,positive,negative] of directionPairs) if (oppositeDirection(before,after,positive,negative)) warnings.add('Opposite direction wording may have changed a claim: '+category+'.')
+    for (const [category,positive,negative,context] of directionPairs) if (oppositeDirection(before,after,positive,negative,context)) warnings.add('Opposite direction wording may have changed a claim: '+category+'.')
   }
   // Catch moved negation/modality even inside a single clause when both
   // target words survive in the opposite text. Synonym replacements alone
@@ -336,6 +365,7 @@ export function checkFidelity(original, revision, preserveTerms = '') {
   const revisedSignals = semanticMarkers(revision)
   for (const [key, label] of [
     ['quantities', 'Quantities and units'], ['numberWords', 'Written-out numbers'],
+    ['weekdays', 'Weekdays'],
     ['negations', 'Negation markers'], ['modalities', 'Modality markers'],
   ]) {
     const start = tally(originalSignals[key]), end = tally(revisedSignals[key])

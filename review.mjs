@@ -1,5 +1,5 @@
-import { diffText } from './engine.mjs?v=20261224-5'
-import { sentenceRanges } from './sentences.mjs?v=20261224-5'
+import { diffText } from './engine.mjs?v=20261224-6'
+import { sentenceRanges } from './sentences.mjs?v=20261224-6'
 
 const wordSegmenter = typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'word' })
@@ -9,7 +9,7 @@ const sentenceSegmenter = typeof Intl.Segmenter === 'function'
   : null
 // Saved numeric group decisions are only valid for the plan which generated
 // their indexes. Changing the coupling algorithm requires a new version.
-export const REVIEW_PLAN_VERSION = 2
+export const REVIEW_PLAN_VERSION = 3
 const MAX_EXACT_WORD_CELLS = 4_000_000
 
 export function wordCount(text) {
@@ -22,13 +22,15 @@ export function wordCount(text) {
 }
 
 function wordsForComparison(text) {
-  const normalized = text.normalize('NFC').toLowerCase()
+  const normalized = text.normalize('NFC').toLowerCase().replace(/[’‘]/gu, "'")
   let words
   if (wordSegmenter) {
     words = []
     for (const part of wordSegmenter.segment(normalized)) if (part.isWordLike) words.push(part.segment)
-  } else words = normalized.match(/[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*/gu) ?? []
-  return words.map(word => word.replace(/\p{P}/gu, ''))
+  } else words = normalized.match(/\p{N}+(?:[.,]\p{N}+)+|[\p{L}\p{M}\p{N}]+(?:'[\p{L}\p{M}\p{N}]+)*/gu) ?? []
+  // Keep punctuation inside word-like tokens: we're/were and 1.5/15 are
+  // different tokens. Standalone punctuation remains a separate measure.
+  return words
 }
 
 // Exact word-level Levenshtein alignment.  First minimize edit count, then
@@ -209,7 +211,8 @@ function uncertainSentenceAlignment(before, after) {
   const ownerMap = list => {
     const owners = new Map()
     for (const [i, row] of list.entries()) for (const word of new Set(row)) {
-      if (word.length < 3) continue
+      // Numbers shorter than three characters still carry protected facts.
+      if (word.length < 3 && !/\p{N}/u.test(word)) continue
       owners.set(word, owners.has(word) ? -1 : i)
     }
     return owners

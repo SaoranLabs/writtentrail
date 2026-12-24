@@ -12,7 +12,7 @@ const definitions = [
   ['punctuation', 'Recurring punctuation', 'Looks for the same internal punctuation sequence in at least four prose sentences, excluding numeric and URL separators.'],
   ['shift', 'Change in sentence length', 'Compares adjacent groups of three complete prose sentences within the same uninterrupted prose block.'],
   ['quotation', 'Quoted text', 'Records visible quotation markers and known quoted ranges as context, not as a writing-pattern finding.'],
-  ['format', 'Lists, headings and references', 'Records recognized lists, headings, citations, bibliographies, and supplied contextual ranges.'],
+  ['format', 'Lists, headings and references', 'Records recognized lists, headings, code fences, citations, bibliographies, and supplied contextual ranges.'],
   ['predictability', 'Text predictability', 'Would require genuine token probability measurements from a specified language model.'],
   ['classifier', 'Trained detector', 'Would require a separately validated classifier on suitable writing samples.'],
   ['watermark', 'Text watermark', 'Would require a known watermark scheme and a compatible verification tool.'],
@@ -46,14 +46,25 @@ function tokens(value, offset = 0, locale = 'en') {
   const tokenizer = segmenter(wordSegmenters, locale, 'word')
   const pieces = tokenizer ? [...tokenizer.segment(value)].filter(piece => piece.isWordLike)
     : [...value.matchAll(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:['’][\p{L}\p{M}]+)*/gu)]
-  return pieces.map(piece => {
+  const links = urlRanges(value)
+  let linkIndex = 0
+  const words = pieces.flatMap(piece => {
     const word = piece.segment ?? piece[0]
-    return {
+    while (linkIndex < links.length && links[linkIndex].end <= piece.index) linkIndex++
+    const link = links[linkIndex]
+    // A URL is one non-lexical unit, not a chain of independent prose
+    // words. Do not count path components as repeated phrasing or length.
+    if (link && piece.index < link.end && piece.index + word.length > link.start) return []
+    return [{
       value: word.normalize('NFC').toLocaleLowerCase(locale).replaceAll('’', "'"),
       start: offset + piece.index,
       end: offset + piece.index + word.length,
-    }
+    }]
   })
+  return [...words, ...links.map(link => ({
+    value: value.slice(link.start, link.end),
+    start: offset + link.start, end: offset + link.end, link: true,
+  }))].sort((a, b) => a.start - b.start)
 }
 
 const suggestions = {
@@ -126,7 +137,11 @@ function quoteRanges(text) {
       const prev = text[index - 1] ?? ''
       const next = text[index + 1] ?? ''
       const insideWord = wordCharacter.test(prev) && wordCharacter.test(next)
-      const canOpen = mark === open && (!needsBoundary || (!wordCharacter.test(prev) && next && !/\s/u.test(next)))
+      // A leading apostrophe in an abbreviated decade (e.g. '90s) is
+      // not an opening quotation marker. Pairing it with a later
+      // possessive apostrophe can hide the intervening genuine prose.
+      const decade = (open === "'" || open === '‘') && /^\d{2}s(?:$|[^\p{L}\p{M}\p{N}])/iu.test(text.slice(index + 1, index + 5))
+      const canOpen = mark === open && !decade && (!needsBoundary || (!wordCharacter.test(prev) && next && !/\s/u.test(next)))
       const canClose = mark === close && (!needsBoundary || (!insideWord && !wordCharacter.test(next)))
       if (canClose && stack.length) {
         const start = stack.pop()
@@ -162,6 +177,26 @@ function isReferenceEntry(text) {
   const author = /^(?:[\p{Lu}][\p{L}\p{M}'’.-]*(?:\s+[\p{Lu}][\p{L}\p{M}'’.-]*){0,3},\s*(?:\p{Lu}\.|[\p{Lu}][\p{L}\p{M}'’-]+))/u
   return author.test(line) && /(?:\b(?:1[5-9]\d{2}|20\d{2})[a-z]?\b|\bdoi\s*:|https?:\/\/)/iu.test(line)
 }
+function fencedRanges(lines) {
+  const ranges = []
+  let open = null
+  for (const line of lines) {
+    const match = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/u.exec(line.raw)
+    if (!match) continue
+    const { 1: marker, 2: rest } = match
+    if (open) {
+      if (marker[0] === open.marker[0] && marker.length >= open.marker.length && !rest.trim()) {
+        ranges.push({ start: open.start, end: line.end })
+        open = null
+      }
+    // An opening backtick fence cannot include backticks in its info string.
+    } else if (marker[0] !== '`' || !rest.includes('`')) {
+      open = { start: line.start, marker }
+    }
+  }
+  // Unmatched fences are not enough evidence to suppress the rest of a draft.
+  return ranges
+}
 function validContextRange(text, item) {
   if (!Number.isInteger(item?.start) || !Number.isInteger(item?.end) ||
       item.start < 0 || item.end <= item.start || item.end > text.length) return false
@@ -180,18 +215,27 @@ function contextRanges(text, options) {
   const add = (range, kind, barrier = false, reason = contextReasons[kind]) => automatic.push({
     ...range, kind, source: 'automatic', reason, barrier,
   })
-  const blockquotes = regexRanges(text, /^[ \t]*>+[ \t]*[^\r\n]+/gmu)
-  for (const range of mergeRanges([...quoteRanges(text), ...blockquotes])) {
-    add(range, 'quotation', blockquotes.some(block => block.start === range.start && block.end === range.end))
-  }
   const lines = [...text.matchAll(/[^\r\n]+/gu)].map(match => ({
     raw: match[0], start: match.index, end: match.index + match[0].length,
   })).filter(line => line.raw.trim())
+  const fences = fencedRanges(lines)
+  const inFence = range => fences.some(fence => range.start < fence.end && range.end > fence.start)
+  for (const range of fences) add(range, 'format', true, 'Recognized matched Markdown code fence')
+  const blockquotes = regexRanges(text, /^[ \t]*>+[ \t]*[^\r\n]+/gmu).filter(range => !inFence(range))
+  const quotes = subtractRanges(0, text.length, fences).flatMap(part => quoteRanges(text.slice(part.start, part.end))
+    .map(range => ({ start: part.start + range.start, end: part.start + range.end })))
+  for (const range of mergeRanges([...quotes, ...blockquotes])) {
+    add(range, 'quotation', blockquotes.some(block => block.start === range.start && block.end === range.end))
+  }
   const numbers = lines.map(line => /^[ \t]*(\d{1,3})[.)][ \t]+\S/u.exec(line.raw))
   const lineRange = line => ({ start: line.start, end: line.end })
   let referenceSection = false, previousReference = false
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]
+    if (inFence(line)) {
+      previousReference = false
+      continue
+    }
     const heading = line.raw.trim().replace(/^#{1,6}[ \t]+/u, '').replace(/\s+#+$/u, '')
     if (bibliographyHeading.test(heading)) {
       referenceSection = true
@@ -206,7 +250,7 @@ function contextRanges(text, options) {
       continue
     }
     const reference = referenceSection && (isReferenceEntry(line.raw) ||
-      (previousReference && /^[ \t]*\r?\n[ \t]*$/u.test(text.slice(lines[index - 1].end, line.start)) && /^(?:doi\s*:|https?:\/\/doi\.org\/|https?:\/\/\S+\s*$)/iu.test(line.raw.trim())))
+      (previousReference && /^[ \t]*(?:\r\n|\r|\n)[ \t]*$/u.test(text.slice(lines[index - 1].end, line.start)) && /^(?:doi\s*:|https?:\/\/doi\.org\/|https?:\/\/\S+\s*$)/iu.test(line.raw.trim())))
     previousReference = Boolean(reference)
     if (reference) {
       add(lineRange(line), 'reference', true)
@@ -226,7 +270,7 @@ function contextRanges(text, options) {
             /^\s*$/u.test(text.slice(line.end, lines[index + 1].start)))) add(lineRange(line), 'format', true)
     }
   }
-  for (const range of citationRanges(text)) add(range, 'citation')
+  for (const range of citationRanges(text)) if (!inFence(range)) add(range, 'citation')
   if (Array.isArray(options.exclusions)) {
     for (const item of options.exclusions) {
       if (!validContextRange(text, item) || !Object.hasOwn(contextReasons, item.kind)) continue
@@ -293,8 +337,12 @@ function sentenceSegments(text, start, end, locale, citations = []) {
       const possibleShortAbbreviation = /(?:\b[ap]\.\s*m|\betc)\.$/iu.test(previousText)
       const shortAbbreviationContinuation = possibleShortAbbreviation && /^[\p{L}\p{N}]/u.test(upcoming) && !obviousNewSentence
       const initialismContinuation = dottedInitialism && /^[\p{L}\p{N}]/u.test(upcoming) && !obviousNewSentence
+      // Multi-use titles also end legitimate sentences (Oak St., Jr., etc.).
+      // Treat a clear discourse opening as a sentence break rather than
+      // manufacturing one long sentence from these two short sentences.
+      const multiUseEnding = /\b(?:St|Mt|Jr|approx|fig|vol|pp|dept|núm|nro|pág|aprox|art)\.$/iu.test(previousText)
       if (inCitation || inUrl || spanishInitialism || spacedTime || initialismContinuation || shortAbbreviationContinuation ||
-          (abbreviated && /^[\p{L}\p{N}]/u.test(upcoming)) ||
+          (abbreviated && /^[\p{L}\p{N}]/u.test(upcoming) && !(multiUseEnding && obviousNewSentence)) ||
           (continuationAfterQuote.test(previousText) && /^\p{Ll}/u.test(upcoming))) {
         // A capitalized token following an initialism may be a proper noun
         // continuation or a new sentence. Keep it readable, but do not use
@@ -325,7 +373,9 @@ function rangeTokens(wordTokens, start, end) {
   return found
 }
 function proseBlocks(text, context, locale, wordTokens) {
-  const whitespaceBreaks = regexRanges(text, /\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*/gu)
+  // Accept LF, CRLF and bare CR paragraph separators; don't reinterpret a
+  // single CRLF as a blank line when the regex backtracks.
+  const whitespaceBreaks = regexRanges(text, /(?:\r\n|\r(?!\n)|(?<!\r)\n)[ \t]*(?:\r\n|\r(?!\n)|(?<!\r)\n)(?:[ \t]*(?:\r\n|\r(?!\n)|(?<!\r)\n))*/gu)
   const blocked = mergeRanges([...whitespaceBreaks, ...context.barriers])
   const allExcluded = mergeRanges([...context.quotes, ...context.formats])
   const blocks = subtractRanges(0, text.length, blocked)
@@ -345,11 +395,14 @@ function proseBlocks(text, context, locale, wordTokens) {
       })).filter(part => part.words.length > 0)
       const words = parts.flatMap(part => part.words)
       if (!words.length) continue
+      // A standalone URL remains visible and counts as one submitted
+      // unit (not an inferred citation), but it cannot be compared as prose.
+      const lexical = words.some(word => !word.link)
       const terminated = /[.!?。！？…]+[»”’"')\]\s]*$/u.test(text.slice(range.start, range.end))
-      const comparable = terminated && !range.uncertain
+      const comparable = lexical && terminated && !range.uncertain
       const complete = comparable && parts.length === 1 && parts[0].start === range.start && parts[0].end === range.end
-      if (!terminated) incompleteSentences += 1
-      if (range.uncertain) ambiguousSentences += 1
+      if (lexical && !terminated) incompleteSentences += 1
+      if (lexical && range.uncertain) ambiguousSentences += 1
       sentences.push({ ...range, id: sentences.length, block, sequence, comparable, complete, parts, words })
     }
   }
@@ -377,8 +430,10 @@ function phraseGroups(sentences) {
     let hadPhrase = false
     for (const [partIndex, part] of sentence.parts.entries()) {
       for (let start = 0; start + 4 < part.words.length; start += 1) {
+        const window = part.words.slice(start, start + 5)
+        if (window.some(word => word.link)) continue
         hadPhrase = true
-        const key = part.words.slice(start, start + 5).map(word => word.value).join(' ')
+        const key = window.map(word => word.value).join(' ')
         addGroup(fiveGrams, key, { sentence: sentence.id, part: partIndex, words: part.words, at: start })
       }
     }
@@ -485,6 +540,7 @@ export function reviewText(text, options = {}) {
   const complete = sentences.filter(sentence => sentence.complete)
   const comparable = sentences.filter(sentence => sentence.comparable)
   const contextWords = Math.max(0, words - proseWords)
+  const links = wordTokens.filter(word => word.link).length
   const findings = []
   const outcomes = new Map()
   function check(key, state, reason, metrics) {
@@ -506,12 +562,13 @@ export function reviewText(text, options = {}) {
     complete.length + ' complete unexcluded prose segments are eligible for whole-sentence comparisons.' +
     (incompleteSentences ? ' ' + incompleteSentences + ' unterminated prose segment(s) were not used for pattern comparisons.' : '') +
     (ambiguousSentences ? ' ' + ambiguousSentences + ' segment(s) had unresolved abbreviation boundaries and were not used for pattern comparisons.' : '') +
+    (links ? ' ' + links + ' recognized URL(s) count as one unit each; URLs are not repeated-phrase words and link-only segments are not compared as prose.' : '') +
     (complete.length < 6 ? ' The small sample limits length comparisons.' : ''),
-    { words, proseWords, contextWords, totalSentences, eligibleSentences: sentences.length, comparableSentences: comparable.length, completeSentences: complete.length, incompleteSentences, ambiguousSentences })
+    { words, proseWords, contextWords, totalSentences, eligibleSentences: sentences.length, comparableSentences: comparable.length, completeSentences: complete.length, incompleteSentences, ambiguousSentences, recognizedLinks: links })
 
   for (const [key, ranges, reason] of [
     ['quotation', context.quotes, 'Recognized quotation markers identify text to read in context. Quotation marks alone do not verify a source.'],
-    ['format', context.formats, 'Recognized headings, lists, author–year citations, and bibliography entries identify text to read in context. Automatic recognition is conservative; citations do not verify sources.'],
+    ['format', context.formats, 'Recognized headings, lists, matched code fences, author–year citations, and bibliography entries identify text to read in context. Automatic recognition is conservative; citations do not verify sources.'],
   ]) {
     const metrics = { regions: ranges.length }
     if (ranges.length) {
@@ -527,7 +584,8 @@ export function reviewText(text, options = {}) {
     const { words, parts } = sentence
     if (sentence.complete) addGroup(repeated, words.map(word => word.value).join(' '),
       { sentence: sentence.id, start: sentence.start, end: sentence.end })
-    if (words.length >= 7 && parts[0].start === sentence.start && parts[0].words.length >= 3) {
+    if (words.filter(word => !word.link).length >= 7 && parts[0].start === sentence.start && parts[0].words.length >= 3 &&
+        !parts[0].words.slice(0, 3).some(word => word.link)) {
       visibleOpenings += 1
       const start = parts[0].words.slice(0, 3)
       addGroup(openings, start.map(word => word.value).join(' '),
@@ -549,7 +607,7 @@ export function reviewText(text, options = {}) {
           ' appears in ' + item.count + ' sentences. The repetition may be intentional.'
       } },
     { key: 'opening', groups: normalizedGroupEntries(openings), minimum: 3, eligible: visibleOpenings,
-      required: 'prose sentences of seven or more words with an unexcluded opening',
+      required: 'prose sentences of seven or more prose words with an unexcluded opening that does not contain a URL',
       describe: item => item.count + ' eligible sentences start with the same three words. Parallel structure may be intentional.' },
     { key: 'punctuation', groups: normalizedGroupEntries(punctuation), minimum: 4, eligible: comparable.length,
       required: 'comparable prose sentences with resolved boundaries',
