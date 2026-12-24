@@ -1,11 +1,11 @@
-import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-3'
-import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-3'
-import { checkFidelity } from './fidelity.mjs?v=20261224-3'
-import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-3'
-import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-3'
+import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-4'
+import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-4'
+import { checkFidelity } from './fidelity.mjs?v=20261224-4'
+import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-4'
+import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-4'
 import { MAX_TEXT, MODES, uid, defaultWorkspace, validateImportedWorkspace, addDraft, removeDraft, updateDraft, checkpoint,
   restoreVersion, withProposal, comparison, decide, decideAll, allReviewed, workspaceKey, loadWorkspace,
-  saveWorkspace, saveRecoveryOnly, replaceDamagedPrimary, pruneOwnMatchingJournal, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-3'
+  saveWorkspace, saveRecoveryOnly, replaceDamagedPrimary, pruneOwnMatchingJournal, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-4'
 
 const $=id=>document.getElementById(id)
 const $$=selector=>Array.from(document.querySelectorAll(selector))
@@ -28,6 +28,8 @@ const manualBuffers=new Map()
 const passageSelections=new Map(), contextChoices=new Map()
 let backupMode='copies', contextLimit=25, backupReadId=0, pendingRestore=null
 let backupCopyGeneration=0, backupCopyJob=null
+let textImportReadId=0,textCopyGeneration=0
+function invalidateTransientTextActions(){textImportReadId++;textCopyGeneration++}
 let localAI=null,localStatusPending=false
 const authSignalKey='writtentrail.web.auth-event.v1'
 function broadcastAuth(userId){try{window.localStorage.setItem(authSignalKey,JSON.stringify({userId,stamp:uid()}))}catch{}}
@@ -73,11 +75,11 @@ function saveNow(){
   if(!dirty||!workspace||storagePaused)return
   if(!storage||!key){status('Not saved','error');alertWorkspace('Browser storage is unavailable. Export a backup to keep your work.');return}
   // Check before writing a journal: the storage event might not have arrived yet.
-  try{if(stamp!==null&&storage.getItem(key)===null){pauseAfterStorageDeletion();return}}catch{
+  try{if((stamp!==null||damagedStorage)&&storage.getItem(key)===null){pauseAfterStorageDeletion();return}}catch{
     status('Not saved','error');alertWorkspace('Browser storage could not be read. Export a backup to keep your open work.');return
   }
   if(conflict){
-    try{const result=saveRecoveryOnly(storage,key,tabId,workspace,version,{expectedStamp:stamp});if(!result.ok&&result.reason==='storage-cleared'){pauseAfterStorageDeletion();return}}catch{}
+    try{const result=saveRecoveryOnly(storage,key,tabId,workspace,version,{expectedStamp:stamp,expectedPrimary:damagedStorage});if(!result.ok&&result.reason==='storage-cleared'){pauseAfterStorageDeletion();return}}catch{}
     status('Conflict — backup needed','error');return
   }
   try{
@@ -106,6 +108,7 @@ window.addEventListener('beforeunload',event=>{
   }
 })
 window.addEventListener('pagehide',event=>{
+  invalidateTransientTextActions()
   // Back-forward cache may preserve the DOM, including pasted private JSON.
   cancelRestore();clearBackupPaste(true)
   if(!workspace||storagePaused)return
@@ -121,7 +124,7 @@ window.addEventListener('pagehide',event=>{
     return
   }
   if(navigator.locks?.request&&saveTask){
-    try{if(storage&&key&&(stamp===null||storage.getItem(key)!==null))saveRecoveryOnly(storage,key,tabId,workspace,version,{expectedStamp:stamp})}catch{}
+    try{if(storage&&key){const result=saveRecoveryOnly(storage,key,tabId,workspace,version,{expectedStamp:stamp,expectedPrimary:damagedStorage});if(!result.ok&&result.reason==='storage-cleared')pauseAfterStorageDeletion()}}catch{}
   }else saveNow()
 })
 window.addEventListener('storage',event=>{
@@ -141,6 +144,7 @@ window.addEventListener('storage',event=>{
   }
 })
 function clearPrivateUI(){
+  invalidateTransientTextActions()
   cancelRestore();clearBackupPaste(true);manualBuffers.clear();passageSelections.clear();contextChoices.clear()
   for(const id of ['original','manual-text','profile-edit-id','profile-name','profile-text','purpose','preserve'])$(id).value=''
   for(const id of ['check-highlight','criteria-list','diff-output','change-list','review-meta','history-list','history-drafts','profile-list','recovery-list','draft-select','profile','privacy-summary','request-status','review-status','check-freshness','highlight-label'])$(id).replaceChildren()
@@ -176,6 +180,7 @@ async function api(path,options={}){
 }
 function showGate(message,error=false){
   setHidden('authenticated-app',true);setHidden('gate',false);$('gate-message').textContent=message
+  setHidden('gate-direct-link',true)
   setHidden('login-form',error);setHidden('gate-retry',!error);$('gate-status').textContent=''
   $$('.nav-link').forEach(b=>b.disabled=true);$('account-name').textContent='';setHidden('sign-out',true);status(error?'Offline':'Private access','saving')
 }
@@ -187,6 +192,9 @@ function enter(s){
   loadForUser(s.user);applyAppearance();renderWorkspace();renderSettings();goPage('workspace');goTool('checks')
 }
 async function connect(){
+  // GitHub Pages cannot set a frame-ancestors HTTP header through this meta
+  // CSP. Refuse framed workspace startup before reading any saved drafts.
+  if(localSite&&window.top!==window.self){showGate('The workspace cannot open inside another page. Open WrittenTrail directly to protect your browser drafts.',true);setHidden('gate-retry',true);setHidden('gate-direct-link',false);status('Open directly','error');return}
   if(localSite){enter({authenticated:true,user:{id:'site-local',name:'This browser'},mode:'site',ai:{available:false,message:'Checking your browser’s on-device AI support…'}});void refreshLocalAI();return}
   if(offline){enter({authenticated:true,user:{id:'preview-local',name:'Offline preview'},mode:'preview',ai:{available:false,message:'Offline preview — AI rewriting is unavailable.'}});return}
   try{const s=await api('/api/session',{signal:AbortSignal.timeout(8000)});enter(s)}
@@ -211,6 +219,7 @@ $('sign-out').addEventListener('click',async()=>{
   if(session?.mode==='hosted')broadcastAuth(null);$('sign-out').disabled=false;workspace=null;session=null;key=null;checkRun=null;request=null;clearPrivateUI();showGate('Signed out. To reopen your local drafts, use your invitation code on this device.')
 })
 function goPage(page){
+  if(page!==currentPage)invalidateTransientTextActions()
   if(page!=='history'&&currentPage==='history'){cancelRestore();clearBackupPaste(true)}
   currentPage=page
   for(const id of ['workspace','history','settings','safety']){setHidden(id+'-page',page!==id);$('nav-'+id).classList.toggle('active',page===id);$('nav-'+id).setAttribute('aria-current',page===id?'page':'false')}
@@ -226,6 +235,7 @@ const toolIds=['checks','paraphrase','revisions']
 const toolPanels={checks:'checks-view',paraphrase:'paraphrase-view',revisions:'revision-view'}
 function goTool(next,focus=false){
   if(!toolIds.includes(next))return
+  if(next!==tool)textCopyGeneration++
   tool=next
   for(const id of toolIds){
     const b=$('tab-'+id);b.classList.toggle('active',next===id);b.setAttribute('aria-selected',String(next===id));b.tabIndex=next===id?0:-1
@@ -294,15 +304,17 @@ $('sample-button').addEventListener('click',()=>{
   }else{workspace=updateDraft(workspace,{...active(),title:'Example draft',original:example,updatedAt:Date.now()})}
   scheduleSave();checkRun=null;decisionUndo=[];renderWorkspace();goTool('checks');runChecks()
 })
-$('import-button').addEventListener('click',()=>$('import-file').click())
+$('import-button').addEventListener('click',()=>{textImportReadId++;$('import-file').click()})
 $('import-file').addEventListener('change',async()=>{
-  const file=$('import-file').files?.[0],epoch=userEpoch;$('import-file').value='';if(!file)return
+  const file=$('import-file').files?.[0],epoch=userEpoch,readId=++textImportReadId,previous=workspace;$('import-file').value='';if(!file)return
+  const current=()=>epoch===userEpoch&&readId===textImportReadId&&!!workspace&&workspace===previous&&currentPage==='workspace'
+  if(!current())return
   if(file.size>128000||!/\.(txt|md)$/i.test(file.name)){toast('Choose a TXT or Markdown file within the 32,000-character limit.');return}
-  try{const text=await file.text();if(epoch!==userEpoch||!workspace)return;if(!text.trim()||text.length>MAX_TEXT||text.includes('\u0000'))throw Error('The file is empty, too long, or not readable text.')
+  try{const text=await file.text();if(!current())return;if(!text.trim()||text.length>MAX_TEXT||text.includes('\u0000'))throw Error('The file is empty, too long, or not readable text.')
     if(active().original.trim()||active().proposal!==null)workspace=addDraft(workspace,file.name.replace(/\.[^.]+$/,'').slice(0,120),text)
     else workspace=updateDraft(workspace,{...active(),title:file.name.replace(/\.[^.]+$/,'').slice(0,120),original:text})
     scheduleSave();checkRun=null;decisionUndo=[];renderWorkspace();toast('Text imported without replacing another draft.')
-  }catch(e){toast(e.message)}
+  }catch(e){if(current())toast(e.message)}
 })
 function historyCapacity(d){return d.history.length<MAX_HISTORY||confirm('This draft already has '+MAX_HISTORY+' saved versions. The oldest version will be removed when a new version is saved. Export a backup first if you need to retain it. Continue?')}
 function saveVersion(){
@@ -312,10 +324,16 @@ function saveVersion(){
 }
 $('save-version').addEventListener('click',saveVersion);$('history-save').addEventListener('click',saveVersion)
 async function copyText(text){
-  try{await navigator.clipboard.writeText(text);toast('Copied.')}
+  const epoch=userEpoch,copyId=++textCopyGeneration,previous=workspace
+  const current=()=>epoch===userEpoch&&copyId===textCopyGeneration&&!!workspace&&workspace===previous&&currentPage==='workspace'
+  if(!current())return
+  try{await navigator.clipboard.writeText(text);if(current())toast('Copied.')}
   catch{
+    // A denied native clipboard request may finish after the user moves on.
+    // Do not issue a second copy of old text or show a stale notification.
+    if(!current())return
     const field=document.createElement('textarea');field.value=text;field.setAttribute('aria-label','Copy text');field.className='clipboard-fallback';document.body.append(field)
-    field.select();try{if(!document.execCommand('copy'))throw Error();toast('Copied.')}catch{toast('Clipboard unavailable. Use Download instead.')}finally{field.remove()}
+    try{field.select();if(!document.execCommand('copy'))throw Error();toast('Copied.')}catch{toast('Clipboard unavailable. Use Download instead.')}finally{field.value='';field.remove()}
   }
 }
 $('copy-original').addEventListener('click',()=>copyText(active().original))
@@ -427,7 +445,7 @@ async function refreshLocalAI(){
   localStatusPending=true
   renderAI()
   try{
-    localAI??=await import('./local-ai.mjs?v=20261224-3')
+    localAI??=await import('./local-ai.mjs?v=20261224-4')
     const availability=await localAI.getLocalAIStatus()
     if(!availability||typeof availability.available!=='boolean'||typeof availability.message!=='string')throw Error('Invalid status')
     session.ai=availability

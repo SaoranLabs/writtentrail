@@ -8,8 +8,8 @@
 <meta name="referrer" content="no-referrer">
 <title>WrittenTrail — Your words, your decisions.</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="./styles.css?v=20261224-3">
-<script type="module" src="./app.mjs?v=20261224-3"></script>
+<link rel="stylesheet" href="./styles.css?v=20261224-4">
+<script type="module" src="./app.mjs?v=20261224-4"></script>
 </head>
 <body>
 <header class="topbar">
@@ -35,6 +35,7 @@
       </form>
       <p class="status-line" id="gate-status" role="alert"></p>
       <button id="gate-retry" class="button secondary" hidden>Try again</button>
+      <a class="button secondary" id="gate-direct-link" href="https://saoranlabs.github.io/writtentrail/" target="_blank" rel="noopener noreferrer" hidden>Open WrittenTrail directly</a>
       <p class="fineprint">Drafts stay in this browser. The website does not require an AI account or API key.</p>
     </div>
   </section>
@@ -192,6 +193,7 @@
         <section class="panel settings-panel safety-card">
           <h2>Website protections</h2>
           <p>This release is served over HTTPS. A restrictive browser content policy blocks remote service connections, embedded objects, third-party scripts, and inline scripts. The page also disables referrer sharing.</p>
+          <p>The workspace refuses to open inside another page. This client-side safeguard reduces framing risks; it is not a server-enforced anti-framing policy.</p>
           <p>No website can guarantee absolute security or uninterrupted access. If an AI feature or storage fails, use manual Color Review, keep your original, and export a backup before closing the page.</p>
           <p class="fineprint">These safeguards reduce common risks, but do not provide an encrypted vault or independently verified security audit.</p>
         </section>

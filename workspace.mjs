@@ -1,4 +1,4 @@
-import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-3'
+import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-4'
 
 export const MAX_TEXT = 32_000
 export const MAX_DRAFTS = 12
@@ -353,9 +353,11 @@ function writeRecovery(storage,key,journal,serialized,hadPrimary) {
   }
   return {ok:true,journal}
 }
-export function saveRecoveryOnly(storage,key,tabId,workspace,expectedVersion,{expectedStamp=null}={}) {
+export function saveRecoveryOnly(storage,key,tabId,workspace,expectedVersion,{expectedStamp=null,expectedPrimary=false}={}) {
   const currentRaw=storage.getItem(key),journal=key+'.recovery.'+tabId
-  if(expectedStamp!==null&&currentRaw===null)return clearedResult()
+  // A damaged primary may be known to exist without having a usable stamp.
+  // Treat its disappearance as deletion, not a new empty workspace.
+  if((expectedStamp!==null||expectedPrimary)&&currentRaw===null)return clearedResult()
   return writeRecovery(storage,key,journal,JSON.stringify(makeEnvelope(workspace,expectedVersion)),currentRaw!==null)
 }
 // Explicit recovery only: the caller must have obtained confirmation that an
