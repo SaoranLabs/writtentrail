@@ -39,6 +39,8 @@ function toast(message){const t=$('toast');t.textContent=message;t.hidden=false;
 function status(label,state='saved'){$('save-status').dataset.status=state;$('save-status').lastElementChild.textContent=label}
 function alertWorkspace(message){$('workspace-alert-text').textContent=message;setHidden('workspace-alert',false)}
 function requestStatus(message='',error=false){const e=$('request-status');e.textContent=message;e.classList.toggle('error',error)}
+function reviewStatus(message='',error=false){const e=$('review-status');e.textContent=message;e.classList.toggle('error',error)}
+function showManualPanel(open=false){setHidden('manual-panel',!open);$('manual-open').setAttribute('aria-expanded',String(open))}
 function getStorage(){try{const s=window.localStorage;s.length;return s}catch{return null}}
 function cleanRedundantJournals(previous) {
   if(!storage||!previous)return
@@ -88,8 +90,9 @@ window.addEventListener('storage',event=>{
 })
 function clearPrivateUI(){
   for(const id of ['original','manual-text','profile-edit-id','profile-name','profile-text','purpose','preserve'])$(id).value=''
-  for(const id of ['check-highlight','criteria-list','diff-output','change-list','review-meta','history-list','history-drafts','profile-list','recovery-list','draft-select','profile','privacy-summary','request-status','check-freshness','highlight-label'])$(id).replaceChildren()
-  for(const id of ['check-results','revision-results','manual-panel','workspace-alert'])setHidden(id,true)
+  for(const id of ['check-highlight','criteria-list','diff-output','change-list','review-meta','history-list','history-drafts','profile-list','recovery-list','draft-select','profile','privacy-summary','request-status','review-status','check-freshness','highlight-label'])$(id).replaceChildren()
+  for(const id of ['check-results','revision-results','workspace-alert'])setHidden(id,true)
+  showManualPanel()
   $('original-count').textContent='0 words · 0 characters';$('history-for').textContent='';$('toast').hidden=true
 }
 function loadForUser(user){
@@ -151,23 +154,40 @@ $('sign-out').addEventListener('click',async()=>{
 })
 function goPage(page){
   currentPage=page
-  for(const id of ['workspace','history','settings']){setHidden(id+'-page',page!==id);$('nav-'+id).classList.toggle('active',page===id);$('nav-'+id).setAttribute('aria-current',page===id?'page':'false')}
+  for(const id of ['workspace','history','settings','safety']){setHidden(id+'-page',page!==id);$('nav-'+id).classList.toggle('active',page===id);$('nav-'+id).setAttribute('aria-current',page===id?'page':'false')}
   if(page==='history')renderHistory()
   if(page==='settings')renderSettings()
 }
 $$('.nav-link').forEach(b=>b.addEventListener('click',()=>workspace&&goPage(b.dataset.page)))
 document.querySelector('.brand').addEventListener('click',e=>{e.preventDefault();if(workspace)goPage('workspace')})
-function goTool(next){
-  tool=next
-  for(const id of ['checks','revisions']){
-    const b=$('tab-'+id);b.classList.toggle('active',next===id);b.setAttribute('aria-selected',String(next===id));b.tabIndex=next===id?0:-1
-  }
-  setHidden('checks-view',next!=='checks');setHidden('revision-view',next!=='revisions')
+for(const [id,page] of [['settings-safety','safety'],['safety-history','history'],['safety-profiles','settings']]){
+  $(id).addEventListener('click',()=>{if(workspace)goPage(page)})
 }
-$('tab-checks').addEventListener('click',()=>goTool('checks'));$('tab-revisions').addEventListener('click',()=>goTool('revisions'))
+const toolIds=['checks','paraphrase','revisions']
+const toolPanels={checks:'checks-view',paraphrase:'paraphrase-view',revisions:'revision-view'}
+function goTool(next,focus=false){
+  if(!toolIds.includes(next))return
+  tool=next
+  for(const id of toolIds){
+    const b=$('tab-'+id);b.classList.toggle('active',next===id);b.setAttribute('aria-selected',String(next===id));b.tabIndex=next===id?0:-1
+    setHidden(toolPanels[id],next!==id)
+  }
+  if(focus)$('tab-'+next).focus()
+}
+for(const id of toolIds)$('tab-'+id).addEventListener('click',()=>goTool(id))
+$('open-color-review').addEventListener('click',()=>goTool('revisions',true))
+$('open-paraphrase').addEventListener('click',()=>goTool('paraphrase',true))
 document.querySelector('.tool-tabs').addEventListener('keydown',e=>{
-  if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const next=e.key==='Home'?'checks':e.key==='End'?'revisions':tool==='checks'?'revisions':'checks';goTool(next);$('tab-'+next).focus()}
+  if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return
+  e.preventDefault()
+  const next=e.key==='Home'?'checks':e.key==='End'?'revisions':toolIds[(toolIds.indexOf(tool)+(e.key==='ArrowRight'?1:toolIds.length-1))%toolIds.length]
+  goTool(next,true)
 })
+function proposalReady(message){
+  requestStatus(message);reviewStatus(message)
+  if(currentPage==='workspace'&&tool==='paraphrase')goTool('revisions',true)
+  else if(currentPage!=='workspace'||tool!=='revisions')toast('Revision ready. Open Color Review to inspect it.')
+}
 function renderCounts(){
   const d=active()
   if(!d)return
@@ -186,7 +206,7 @@ $('draft-select').addEventListener('change',()=>switchDraft($('draft-select').va
 function renderWorkspace(){
   if(!workspace)return
   renderDraftSelect();$('original').value=active().original;renderCounts();renderOptions();renderChecks();renderRevision()
-  $('manual-text').value='';setHidden('manual-panel',true);requestStatus('')
+  $('manual-text').value='';showManualPanel();requestStatus('');reviewStatus('')
 }
 $('original').addEventListener('input',()=>{
   const d=active();if(!d)return
@@ -243,7 +263,7 @@ function download(text,name,mime='text/plain;charset=utf-8'){
 function backupDownload(w=workspace){
   download(JSON.stringify(w,null,2),'WrittenTrail-backup-'+new Date().toISOString().slice(0,10)+'.json','application/json')
 }
-for(const id of ['backup-button','history-export','settings-export'])$(id).addEventListener('click',()=>backupDownload())
+for(const id of ['backup-button','history-export','settings-export','safety-export'])$(id).addEventListener('click',()=>backupDownload())
 function badgeClass(state){
   const s=state.toLowerCase()
   if(s.includes('partial'))return 'partial';if(s.includes('pattern')||s.includes('match found'))return 'pattern'
@@ -332,14 +352,14 @@ function renderAI(){
   $('generate').textContent=request?'Working…':d.options.amount===0?'Keep original (0%)':localSite&&ai.setup?'Set up AI & generate':'Generate revision'
   $('generate').disabled=!!request||(d.options.amount!==0&&(!ai.available||(localSite&&(!localAI||localStatusPending))))
   setHidden('recheck-ai',!localSite);$('recheck-ai').disabled=!!request||localStatusPending
-  setHidden('cancel',!request);$('manual-open').disabled=!!request;$('compare-manual').disabled=!!request
+  setHidden('cancel',!request);setHidden('review-busy',!request);$('manual-open').disabled=!!request;$('compare-manual').disabled=!!request
 }
 $('generate').addEventListener('click',async()=>{
   const d=active();if(!d.original.trim()){requestStatus('Add original text first.',true);return}
   if(request)return
   const options={...d.options};const profile=options.tone==='sample'?workspace.profiles.find(p=>p.id===options.profileId):null
   if(options.amount===0){
-    update(withProposal(d,d.original,'ai',{rewriteAmount:{target:0,actual:0,status:'unchanged'},semantic:{status:'not-needed',note:'The text is unchanged.'},warnings:[]}));decisionUndo=[];cleanView=false;renderRevision();requestStatus('0% — original retained exactly.');return
+    update(withProposal(d,d.original,'ai',{rewriteAmount:{target:0,actual:0,status:'unchanged'},semantic:{status:'not-needed',note:'The text is unchanged.'},warnings:[]}));decisionUndo=[];cleanView=false;changeLimit=40;renderRevision();proposalReady('0% — original retained exactly.');return
   }
   if(!session?.ai?.available||(localSite&&(!localAI||localStatusPending))){requestStatus('AI rewriting is unavailable right now. You can still compare your own revision.',true);return}
   saveNow();if(dirty){requestStatus('Save your workspace or export a backup before starting an AI request. Resolve any storage conflict in History.',true);return}
@@ -368,7 +388,7 @@ $('generate').addEventListener('click',async()=>{
       requestStatus('The draft changed while the request was running. No result was applied.',true);return
     }
     update(withProposal(current,data.text,'ai',data));decisionUndo=[];cleanView=false;changeLimit=40
-    if(active().id===current.id){renderRevision();requestStatus('Revision ready for your review. The original is unchanged.')}
+    if(active().id===current.id){renderRevision();proposalReady('Revision ready for your review. The original is unchanged.')}
     else toast('A revision is ready in '+current.title+'.')
   }catch(e){
     if(ticket.epoch!==userEpoch||request!==ticket)return
@@ -377,11 +397,11 @@ $('generate').addEventListener('click',async()=>{
   }finally{clearTimeout(timeout);if(request===ticket){request=null;if(ticket.epoch===userEpoch){renderAI();void refreshLocalAI()}}}
 })
 $('cancel').addEventListener('click',()=>request?.controller.abort())
-$('manual-open').addEventListener('click',()=>{setHidden('manual-panel',!$('manual-panel').hidden);if(!$('manual-panel').hidden){$('manual-text').value=active().proposal??'';$('manual-text').focus()}})
+$('manual-open').addEventListener('click',()=>{const open=$('manual-panel').hidden;showManualPanel(open);if(open){$('manual-text').value=active().proposal??'';reviewStatus();$('manual-text').focus()}})
 $('compare-manual').addEventListener('click',()=>{
   const d=active(),value=$('manual-text').value
-  if(!d.original.trim()||!value.trim()){requestStatus('Add both the original and suggested text.',true);return}
-  try{update(withProposal(d,value,'manual',null));decisionUndo=[];changeLimit=40;cleanView=false;setHidden('manual-panel',true);requestStatus('Manual comparison ready. It has not been checked by an AI model.');renderRevision()}catch(e){requestStatus(e.message,true)}
+  if(!d.original.trim()||!value.trim()){reviewStatus('Add both the original and suggested text.',true);return}
+  try{update(withProposal(d,value,'manual',null));decisionUndo=[];changeLimit=40;cleanView=false;showManualPanel();reviewStatus('Manual comparison ready. It has not been checked by an AI model.');renderRevision()}catch(e){reviewStatus(e.message,true)}
 })
 function diffPart(container,part){
   if(!part.edited){container.append(document.createTextNode(part.before));return}
@@ -409,6 +429,7 @@ function renderRevision(){
   const d=active();if(!d)return;renderAI()
   const exists=d.proposal!==null
   setHidden('revision-empty',exists);setHidden('revision-results',!exists)
+  $('paraphrase-next-text').textContent=exists?'A proposal is saved for this draft. Open Color Review to inspect it before using it.':'Color Review also works without AI. Compare your own suggested edits at any time.'
   if(!exists)return
   const r=comparison(d);setHidden('stale-notice',!r.stale)
   const meta=$('review-meta');meta.replaceChildren()

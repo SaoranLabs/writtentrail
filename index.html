@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <title>WrittenTrail — Your words, your decisions.</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="./styles.css">
@@ -16,6 +18,7 @@
     <button class="nav-link active" id="nav-workspace" data-page="workspace" type="button">Workspace</button>
     <button class="nav-link" id="nav-history" data-page="history" type="button">History</button>
     <button class="nav-link" id="nav-settings" data-page="settings" type="button">Settings</button>
+    <button class="nav-link" id="nav-safety" data-page="safety" type="button">Safety</button>
   </nav>
   <div class="account"><span class="save-status" id="save-status" role="status"><i class="status-dot"></i><span>Connecting…</span></span><span class="account-name" id="account-name"></span><button class="quiet-button" id="sign-out" hidden>Sign out</button></div>
 </header>
@@ -58,8 +61,9 @@
         </section>
         <section class="panel review-panel" aria-label="Writing tools">
           <div class="tool-tabs" role="tablist" aria-label="Writing tools">
-            <button id="tab-checks" class="tool-tab active" role="tab" aria-controls="checks-view" aria-selected="true">Antonio Checks</button>
-            <button id="tab-revisions" class="tool-tab" role="tab" aria-controls="revision-view" aria-selected="false">Revisions</button>
+            <button id="tab-checks" class="tool-tab active" role="tab" type="button" aria-controls="checks-view" aria-selected="true" tabindex="0">Antonio Checks</button>
+            <button id="tab-paraphrase" class="tool-tab" role="tab" type="button" aria-controls="paraphrase-view" aria-selected="false" tabindex="-1">Paraphrasing</button>
+            <button id="tab-revisions" class="tool-tab" role="tab" type="button" aria-controls="revision-view" aria-selected="false" tabindex="-1">Color Review</button>
           </div>
           <section id="checks-view" role="tabpanel" aria-labelledby="tab-checks">
             <div class="tool-toolbar">
@@ -77,8 +81,8 @@
               <p class="fineprint">A matching pattern can occur in genuine writing. Missing evidence stays unavailable, never a penalty or a claim about authorship.</p>
             </div>
           </section>
-          <section id="revision-view" role="tabpanel" aria-labelledby="tab-revisions" hidden>
-            <div class="tool-toolbar"><div><h2>Revise your draft</h2><p class="muted">Choose how much to change, then decide what to keep.</p></div></div>
+          <section id="paraphrase-view" role="tabpanel" aria-labelledby="tab-paraphrase" hidden>
+            <div class="tool-toolbar"><div><h2>Paraphrase your draft</h2><p class="muted">Choose how much to change. A proposal never replaces your original.</p></div></div>
             <div class="mode-list" role="group" aria-label="Rewrite mode">
               <button class="mode-button" data-mode="polish" aria-pressed="false"><strong>Polish</strong><span>Light edits · 15%</span></button>
               <button class="mode-button active" data-mode="rephrase" aria-pressed="true"><strong>Rephrase</strong><span>Natural clarity · 40%</span></button>
@@ -96,11 +100,18 @@
                 </div>
               </div>
             </details>
-            <div class="rewrite-actions"><button class="button primary" id="generate">Generate revision</button><button class="button secondary" id="cancel" hidden>Cancel</button><button id="manual-open" class="button tertiary">Compare my own revision</button></div>
+            <div class="rewrite-actions"><button class="button primary" id="generate">Generate revision</button><button class="button secondary" id="cancel" hidden>Cancel</button></div>
             <div id="ai-notice" class="notice neutral"><span id="ai-status-text" role="status"></span><button class="button small tertiary" id="recheck-ai" type="button" hidden>Recheck AI</button></div>
             <div id="request-status" class="status-line" role="status"></div>
+            <div class="tool-next"><div><h3>Review before using any rewrite</h3><p id="paraphrase-next-text" class="muted">Color Review also works without AI. Compare your own suggested edits at any time.</p></div><button id="open-color-review" class="button secondary" type="button">Open Color Review</button></div>
+          </section>
+          <section id="revision-view" role="tabpanel" aria-labelledby="tab-revisions" hidden>
+            <div class="tool-toolbar"><div><h2>Color-coded comparison</h2><p class="muted">See every change, choose what to keep, and copy only the accepted text.</p></div></div>
+            <div class="rewrite-actions"><button id="manual-open" class="button primary" type="button" aria-expanded="false" aria-controls="manual-panel">Compare my own revision</button><button id="open-paraphrase" class="button secondary" type="button">Go to Paraphrasing</button></div>
+            <div id="review-busy" class="notice neutral" hidden>AI generation is in progress. Return to Paraphrasing to cancel, or wait before starting another comparison.</div>
+            <div id="review-status" class="status-line" role="status"></div>
             <div id="manual-panel" class="manual-panel" hidden><label for="manual-text">Your suggested revision</label><textarea id="manual-text" rows="5" maxlength="32000" placeholder="Paste your revised version here."></textarea><button id="compare-manual" class="button secondary">Compare text</button></div>
-            <div id="revision-empty" class="empty-state slim"><span class="empty-icon diff-icon" aria-hidden="true"><i></i><i></i><i></i></span><h3>Every change is visible</h3><p>Generate a revision or compare your own revised text. Nothing changes until you accept it.</p></div>
+            <div id="revision-empty" class="empty-state slim"><span class="empty-icon diff-icon" aria-hidden="true"><i></i><i></i><i></i></span><h3>Every change is visible</h3><p>Generate a proposal in Paraphrasing, or paste your own revised text above. Nothing changes until you accept it.</p></div>
             <div id="revision-results" hidden>
               <div id="stale-notice" class="notice amber" hidden>The original has changed since this comparison. Your earlier proposal is preserved. <button class="button small secondary" id="rebase">Compare against current draft</button></div>
               <div class="review-meta" id="review-meta"></div>
@@ -130,8 +141,38 @@
         </section>
         <div class="settings-stack">
           <section class="panel settings-panel"><h2>Appearance</h2><div class="row-field"><label for="theme">Theme</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div><div class="row-field"><label for="reading-size">Reading size</label><select id="reading-size"><option value="compact">Compact</option><option value="normal">Normal</option><option value="large">Large</option></select></div></section>
-          <section class="panel settings-panel"><h2>Privacy &amp; reliability</h2><div id="privacy-summary" class="muted"></div><p class="fineprint">WrittenTrail analyzes writing patterns, not authorship. The checker and comparison editor work without AI. The original draft stays unchanged even when an AI request fails.</p><button id="settings-export" class="button secondary">Export workspace backup</button></section>
+          <section class="panel settings-panel"><h2>Privacy &amp; reliability</h2><div id="privacy-summary" class="muted"></div><p class="fineprint">WrittenTrail analyzes writing patterns, not authorship. The checker and comparison editor work without AI. The original draft stays unchanged even when an AI request fails.</p><div class="page-actions"><button id="settings-export" class="button secondary">Export workspace backup</button><button id="settings-safety" class="button tertiary" type="button">Safety &amp; privacy</button></div></section>
         </div>
+      </div>
+    </section>
+    <section id="safety-page" class="page" hidden aria-labelledby="safety-heading">
+      <div class="page-heading"><div><h1 id="safety-heading">Safety &amp; privacy</h1><p class="muted">Understand how your writing is handled, what the tools can tell you, and how to protect your work.</p></div></div>
+      <div class="content-grid safety-grid">
+        <section class="panel settings-panel safety-card">
+          <h2>Your text stays in your browser</h2>
+          <p>WrittenTrail does not upload your drafts, writing samples, or check results to a remote writing service. Optional paraphrasing uses a supported browser’s on-device model; the browser may need to download it first.</p>
+          <p>There are no accounts, advertising trackers, or paid model keys in WrittenTrail. The hosting provider may log normal website visits, including IP addresses.</p>
+          <div class="notice amber">Local storage is not encrypted or password-protected. Avoid confidential personal information and shared devices. Browser extensions and other pages on this same hostname can potentially access locally stored text.</div>
+        </section>
+        <section class="panel settings-panel safety-card">
+          <h2>Keep control of your schoolwork</h2>
+          <p>Antonio Checks identifies writing patterns and flags evidence that may need human review. Neither a flagged pattern nor an absence of flags proves who wrote a text. Never use the results as evidence of misconduct.</p>
+          <p>Paraphrasing can change meaning or introduce errors. Check the proposed changes, facts, quotations and citations yourself; reject anything that changes your intention. Follow your school’s rules and disclose AI assistance where required.</p>
+          <p>Keep your own drafts, notes and sources. Version history stores local snapshots, not verified proof of authorship.</p>
+        </section>
+        <section class="panel settings-panel safety-card">
+          <h2>Protect and recover your work</h2>
+          <p>Your drafts and versions are saved in this browser profile, not synced between devices. Export a backup regularly and before clearing browser data or switching devices. Backups are unencrypted files; store them somewhere private.</p>
+          <div class="page-actions"><button id="safety-export" class="button primary" type="button">Export workspace backup</button><button id="safety-history" class="button secondary" type="button">Manage drafts &amp; recovery</button></div>
+          <p>In History, remove drafts or recovery copies individually. In Settings, delete writing profiles. Close other WrittenTrail tabs before deleting anything to avoid saving stale copies. Browser site-data removal can affect other projects on this hostname. It does not delete exported files or clipboard contents.</p>
+          <div class="page-actions"><button id="safety-profiles" class="button secondary" type="button">Manage writing profiles</button></div>
+        </section>
+        <section class="panel settings-panel safety-card">
+          <h2>Website protections</h2>
+          <p>This release is served over HTTPS. A restrictive browser content policy blocks remote service connections, embedded objects, third-party scripts, and inline scripts. The page also disables referrer sharing.</p>
+          <p>No website can guarantee absolute security or uninterrupted access. If an AI feature or storage fails, use manual Color Review, keep your original, and export a backup before closing the page.</p>
+          <p class="fineprint">These safeguards reduce common risks, but do not provide an encrypted vault or independently verified security audit.</p>
+        </section>
       </div>
     </section>
   </div>
