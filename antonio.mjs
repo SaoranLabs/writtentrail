@@ -12,7 +12,7 @@ const definitions = [
   ['punctuation', 'Recurring punctuation', 'Looks for the same internal punctuation sequence in at least four prose sentences, excluding numeric and URL separators.'],
   ['shift', 'Change in sentence length', 'Compares adjacent groups of three complete prose sentences within the same uninterrupted prose block.'],
   ['quotation', 'Quoted text', 'Records visible quotation markers and known quoted ranges as context, not as a writing-pattern finding.'],
-  ['format', 'Lists and headings', 'Records marked lists, recognized headings, and known formatting ranges as context.'],
+  ['format', 'Lists, headings and references', 'Records recognized lists, headings, citations, bibliographies, and supplied contextual ranges.'],
   ['predictability', 'Text predictability', 'Would require genuine token probability measurements from a specified language model.'],
   ['classifier', 'Trained detector', 'Would require a separately validated classifier on suitable writing samples.'],
   ['watermark', 'Text watermark', 'Would require a known watermark scheme and a compatible verification tool.'],
@@ -28,7 +28,7 @@ const titlesEnding = /\b(?:Mr|Mrs|Ms|Mx|Dr|Dra|Prof|Profa|Sr|Sra|Srta|Sres|Jr|St
 const abbreviationsEnding = /\b(?:e\.g|i\.e|p\.\s*ej|cf|vs|fig|approx|vol|pp|dept|núm|nro|pág|aprox|art)\.$/iu
 const initialsEnding = /(?:^|\s)(?:\p{Lu}|p)\.$/u
 const continuationAfterQuote = /(?:\.{3,}|…)[»”’"')\]]*$|[.!?。！？][»”’"')\]]+$/u
-const knownHeading = /^(?:abstract|introduction|background|literature review|method(?:s|ology)?|materials and methods|results|discussion|analysis|conclusions?|recommendations?|references|bibliography|appendix(?:\s+[\p{L}\p{N}]+)?|acknowledg(?:e)?ments?|contents|summary|resumen|introducción|antecedentes|marco teórico|metodología|métodos|materiales y métodos|resultados|discusión|análisis|conclusiones?|recomendaciones|referencias|bibliografía|anexo(?:\s+[\p{L}\p{N}]+)?|agradecimientos|índice)\s*:?$/iu
+const knownHeading = /^(?:abstract|introduction|background|literature review|method(?:s|ology)?|materials and methods|results|discussion|analysis|conclusions?|recommendations?|references|bibliography|works cited|appendix(?:\s+[\p{L}\p{N}]+)?|acknowledg(?:e)?ments?|contents|summary|resumen|introducción|antecedentes|marco teórico|metodología|métodos|materiales y métodos|resultados|discusión|análisis|conclusiones?|recomendaciones|referencias|bibliografía|obras citadas|fuentes consultadas|anexo(?:\s+[\p{L}\p{N}]+)?|agradecimientos|índice)\s*:?$/iu
 const maxFindingsPerPattern = 8
 
 function localeFor(options) {
@@ -139,58 +139,122 @@ function quoteRanges(text) {
   return found
 }
 
+const bibliographyHeading = /^(?:references|bibliography|works cited|referencias|bibliografía|obras citadas|fuentes consultadas)\s*:?$/iu
+const yearNotation = /^(?:\d{4}[a-z]?|n\.\s*d\.|s\.\s*f\.)(?:\s*,\s*(?:pp?\.|págs?\.|paras?\.)\s*\d+(?:\s*[-–—]\s*\d+)?)?$/iu
+// Conservative author-year notation. This does not verify the source or
+// claim to recognize every style of citation from unstructured text.
+const citationAuthor = /^(?:[\p{Lu}][\p{L}\p{M}'’.-]*|(?:de|del|la|las|los|van|von|den|der|ten|ter|da|das|do|dos|di|du)|(?:et al\.)|(?:y|and|&))(?:[ \t]+(?:[\p{Lu}][\p{L}\p{M}'’.-]*|de|del|la|las|los|van|von|den|der|ten|ter|da|das|do|dos|di|du|et al\.|y|and|&))*$/u
+function citationRanges(text) {
+  return regexRanges(text, /\([^()\r\n]{1,240}\)/gu).filter(range => {
+    const content = text.slice(range.start + 1, range.end - 1)
+    return content.split(/\s*;\s*/u).every(part => {
+      const comma = part.indexOf(',')
+      return comma > 0 && /\p{Lu}/u.test(part.slice(0, comma)) && citationAuthor.test(part.slice(0, comma).trim()) &&
+        yearNotation.test(part.slice(comma + 1).trim())
+    })
+  })
+}
+function isReferenceEntry(text) {
+  const line = text.trim().replace(/^(?:\[\d+\]|\d+[.)])\s+/u, '')
+  // A recognizable bibliographic author-initial prefix and publication year,
+  // or publication marker following an author-like prefix. Generic prose
+  // under a reference heading remains eligible for review.
+  const author = /^(?:[\p{Lu}][\p{L}\p{M}'’.-]*(?:\s+[\p{Lu}][\p{L}\p{M}'’.-]*){0,3},\s*(?:\p{Lu}\.|[\p{Lu}][\p{L}\p{M}'’-]+))/u
+  return author.test(line) && /(?:\b(?:1[5-9]\d{2}|20\d{2})[a-z]?\b|\bdoi\s*:|https?:\/\/)/iu.test(line)
+}
+function validContextRange(text, item) {
+  if (!Number.isInteger(item?.start) || !Number.isInteger(item?.end) ||
+      item.start < 0 || item.end <= item.start || item.end > text.length) return false
+  // Reject offsets in the middle of a surrogate pair, not valid text selections.
+  const splitsPair = at => at > 0 && at < text.length && /[\uD800-\uDBFF]/u.test(text[at - 1]) && /[\uDC00-\uDFFF]/u.test(text[at])
+  return !splitsPair(item.start) && !splitsPair(item.end)
+}
+const contextReasons = {
+  quotation: 'Quotation or blockquote markers',
+  format: 'Recognized heading or list marker',
+  citation: 'Recognized author–year citation notation',
+  reference: 'Recognized bibliography entry in a reference section',
+}
 function contextRanges(text, options) {
+  const automatic = [], manual = []
+  const add = (range, kind, barrier = false, reason = contextReasons[kind]) => automatic.push({
+    ...range, kind, source: 'automatic', reason, barrier,
+  })
   const blockquotes = regexRanges(text, /^[ \t]*>+[ \t]*[^\r\n]+/gmu)
-  const quotes = [...quoteRanges(text), ...blockquotes]
-  const formats = []
-  const formatBarriers = [...blockquotes]
+  for (const range of mergeRanges([...quoteRanges(text), ...blockquotes])) {
+    add(range, 'quotation', blockquotes.some(block => block.start === range.start && block.end === range.end))
+  }
   const lines = [...text.matchAll(/[^\r\n]+/gu)].map(match => ({
     raw: match[0], start: match.index, end: match.index + match[0].length,
   })).filter(line => line.raw.trim())
   const numbers = lines.map(line => /^[ \t]*(\d{1,3})[.)][ \t]+\S/u.exec(line.raw))
-  const addFormat = line => {
-    const range = { start: line.start, end: line.end }
-    formats.push(range)
-    formatBarriers.push(range)
-  }
+  const lineRange = line => ({ start: line.start, end: line.end })
+  let referenceSection = false, previousReference = false
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]
-    if (/^[ \t]*(?:#{1,6}[ \t]+|[-+*•◦▪‣–—][ \t]+)\S/u.test(line.raw) ||
-        knownHeading.test(line.raw.trim())) {
-      addFormat(line)
+    const heading = line.raw.trim().replace(/^#{1,6}[ \t]+/u, '').replace(/\s+#+$/u, '')
+    if (bibliographyHeading.test(heading)) {
+      referenceSection = true
+      previousReference = false
+      add(lineRange(line), 'format', true, 'Recognized bibliography heading')
+      continue
+    }
+    if (/^[ \t]*#{1,6}[ \t]+\S/u.test(line.raw) || knownHeading.test(heading)) {
+      referenceSection = false
+      previousReference = false
+      add(lineRange(line), 'format', true)
+      continue
+    }
+    const reference = referenceSection && (isReferenceEntry(line.raw) ||
+      (previousReference && /^[ \t]*\r?\n[ \t]*$/u.test(text.slice(lines[index - 1].end, line.start)) && /^(?:doi\s*:|https?:\/\/doi\.org\/|https?:\/\/\S+\s*$)/iu.test(line.raw.trim())))
+    previousReference = Boolean(reference)
+    if (reference) {
+      add(lineRange(line), 'reference', true)
+      continue
+    }
+    if (/^[ \t]*[-+*•◦▪‣–—][ \t]+\S/u.test(line.raw)) {
+      add(lineRange(line), 'format', true)
       continue
     }
     if (numbers[index]) {
       const number = Number(numbers[index][1])
-      // A lone numbered prose line is ambiguous; only a sequential list is
-      // confidently recognized from plain text. Other structure can be supplied.
       const previous = numbers[index - 1]
       const next = numbers[index + 1]
       if ((previous && Number(previous[1]) + 1 === number &&
             /^\s*$/u.test(text.slice(lines[index - 1].end, line.start))) ||
           (next && Number(next[1]) === number + 1 &&
-            /^\s*$/u.test(text.slice(line.end, lines[index + 1].start)))) addFormat(line)
+            /^\s*$/u.test(text.slice(line.end, lines[index + 1].start)))) add(lineRange(line), 'format', true)
     }
   }
-  let manual = 0
+  for (const range of citationRanges(text)) add(range, 'citation')
   if (Array.isArray(options.exclusions)) {
     for (const item of options.exclusions) {
-      if (!Number.isInteger(item?.start) || !Number.isInteger(item?.end) ||
-          item.start < 0 || item.end <= item.start || item.end > text.length) continue
-      if (item.kind === 'quotation') quotes.push({ start: item.start, end: item.end })
-      else if (item.kind === 'format') {
-        formats.push({ start: item.start, end: item.end })
-        formatBarriers.push({ start: item.start, end: item.end })
-      } else continue
-      manual += 1
+      if (!validContextRange(text, item) || !Object.hasOwn(contextReasons, item.kind)) continue
+      manual.push({ start: item.start, end: item.end, kind: item.kind,
+        source: 'manual', reason: 'User-marked contextual range',
+        barrier: item.kind === 'format' || item.kind === 'reference' })
     }
   }
-  return { quotes: mergeRanges(quotes), formats: mergeRanges(formats),
-    barriers: mergeRanges(formatBarriers), manual }
+  const included = mergeRanges(Array.isArray(options.inclusions) ? options.inclusions.filter(item => validContextRange(text, item)) : [])
+  const manuallyMarked = mergeRanges(manual)
+  const restored = mergeRanges([...included, ...manuallyMarked])
+  // Explicit user markings win over automatic labels; explicit inclusions
+  // restore only automatic exclusions. Keep the source and exact offsets.
+  const effective = [...automatic.flatMap(range => subtractRanges(range.start, range.end, restored)
+    .map(part => ({ ...range, ...part }))), ...manual]
+    .sort((a, b) => a.start - b.start || a.end - b.end)
+  return {
+    contexts: effective.map(({ barrier, ...entry }) => entry),
+    quotes: mergeRanges(effective.filter(range => range.kind === 'quotation')),
+    formats: mergeRanges(effective.filter(range => range.kind !== 'quotation')),
+    barriers: mergeRanges(effective.filter(range => range.barrier)),
+    citations: mergeRanges(effective.filter(range => range.kind === 'citation')),
+  }
 }
 
-function sentenceSegments(text, start, end, locale) {
+function sentenceSegments(text, start, end, locale, citations = []) {
   const value = text.slice(start, end)
+  const urls = urlRanges(value).map(range => ({ start: start + range.start, end: start + range.end }))
   const splitter = segmenter(sentenceSegmenters, locale, 'sentence')
   const pieces = splitter ? splitter.segment(value)
     : value.matchAll(/[\s\S]+?(?:[.!?。！？…]+[»”’"')\]]*(?=\s|$)|$)/gu)
@@ -219,8 +283,23 @@ function sentenceSegments(text, start, end, locale) {
       const upcoming = text.slice(next.start, next.end).replace(/^[¿¡“‘«"'(\[]*/u, '')
       const abbreviated = titlesEnding.test(previousText) || abbreviationsEnding.test(previousText) || initialsEnding.test(previousText) ||
         (/\b(?:No|Nº)\.$/iu.test(previousText) && /^\p{N}/u.test(upcoming))
-      if ((abbreviated && /^[\p{L}\p{N}]/u.test(upcoming)) ||
+      const inCitation = citations.some(range => prior.end > range.start && prior.end < range.end)
+      const inUrl = urls.some(range => prior.end > range.start && prior.end < range.end)
+      const dottedInitialism = /(?:^|[^\p{L}\p{N}])(?:[\p{Lu}]{1,3}\.\s*){2,}$/u.test(previousText)
+      const spanishInitialism = /\b(?:EE|FF)\.$/u.test(previousText) && /^(?:UU|AA)\./u.test(upcoming)
+      const obviousNewSentence = /^(?:I|We|You|He|She|They|It|This|That|These|Those|The|A|An|Then|However|Meanwhile|Finally|Next|Yo|Tú|Él|Ella|Nosotros|Ellos|Ellas|El|La|Los|Las|Un|Una|Este|Esta|Esto|Después|Luego|Entonces|Además|Sin embargo|Por último)(?=\s|[,:;]|$)/u.test(upcoming)
+      const spacedInitial = /^(?:\p{Lu}{1,3}\.)(?:\s|$)/u.test(upcoming)
+      const spacedTime = /\b\d+(?::\d{2})?\s+[ap]\.$/iu.test(previousText) && /^m\./iu.test(upcoming)
+      const possibleShortAbbreviation = /(?:\b[ap]\.\s*m|\betc)\.$/iu.test(previousText)
+      const shortAbbreviationContinuation = possibleShortAbbreviation && /^[\p{L}\p{N}]/u.test(upcoming) && !obviousNewSentence
+      const initialismContinuation = dottedInitialism && /^[\p{L}\p{N}]/u.test(upcoming) && !obviousNewSentence
+      if (inCitation || inUrl || spanishInitialism || spacedTime || initialismContinuation || shortAbbreviationContinuation ||
+          (abbreviated && /^[\p{L}\p{N}]/u.test(upcoming)) ||
           (continuationAfterQuote.test(previousText) && /^\p{Ll}/u.test(upcoming))) {
+        // A capitalized token following an initialism may be a proper noun
+        // continuation or a new sentence. Keep it readable, but do not use
+        // that unresolved boundary for pattern measurements.
+        if ((initialismContinuation || shortAbbreviationContinuation) && /^\p{Lu}/u.test(upcoming) && !spacedInitial) prior.uncertain = true
         prior.end = next.end
         continue
       }
@@ -230,35 +309,51 @@ function sentenceSegments(text, start, end, locale) {
   return ranges
 }
 
-function proseBlocks(text, context, locale) {
+// Count original whole tokens rather than retokenizing fragments. A manual
+// exclusion that intersects a word makes that token ineligible, never two words.
+function rangeTokens(wordTokens, start, end) {
+  let low = 0, high = wordTokens.length
+  while (low < high) {
+    const at = (low + high) >>> 1
+    if (wordTokens[at].start < start) low = at + 1
+    else high = at
+  }
+  const found = []
+  for (let i = low; i < wordTokens.length && wordTokens[i].start < end; i++) {
+    if (wordTokens[i].end <= end) found.push(wordTokens[i])
+  }
+  return found
+}
+function proseBlocks(text, context, locale, wordTokens) {
   const whitespaceBreaks = regexRanges(text, /\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*/gu)
   const blocked = mergeRanges([...whitespaceBreaks, ...context.barriers])
   const allExcluded = mergeRanges([...context.quotes, ...context.formats])
   const blocks = subtractRanges(0, text.length, blocked)
   const sentences = []
-  // Count the original segments with the same formatting boundaries used for
-  // prose. This keeps the denominator consistent even when manual exclusions
-  // introduce a new boundary in the middle of a source sentence.
-  let totalSentences = context.barriers.flatMap(range => sentenceSegments(text, range.start, range.end, locale))
-    .filter(range => tokens(text.slice(range.start, range.end), range.start, locale).length).length
-  let sequence = 0
+  let totalSentences = context.barriers.flatMap(range => sentenceSegments(text, range.start, range.end, locale, context.citations))
+    .filter(range => rangeTokens(wordTokens, range.start, range.end).length).length
+  let sequence = 0, incompleteSentences = 0, ambiguousSentences = 0
   for (const [block, span] of blocks.entries()) {
-    for (const range of sentenceSegments(text, span.start, span.end, locale)) {
-      const originalWords = tokens(text.slice(range.start, range.end), range.start, locale)
+    for (const range of sentenceSegments(text, span.start, span.end, locale, context.citations)) {
+      const originalWords = rangeTokens(wordTokens, range.start, range.end)
       if (!originalWords.length) continue
       totalSentences += 1
       sequence += 1
       const parts = subtractRanges(range.start, range.end, allExcluded).map(part => ({
         ...part, value: text.slice(part.start, part.end),
-        words: tokens(text.slice(part.start, part.end), part.start, locale),
+        words: rangeTokens(wordTokens, part.start, part.end),
       })).filter(part => part.words.length > 0)
       const words = parts.flatMap(part => part.words)
       if (!words.length) continue
-      const complete = parts.length === 1 && parts[0].start === range.start && parts[0].end === range.end
-      sentences.push({ ...range, id: sentences.length, block, sequence, complete, parts, words })
+      const terminated = /[.!?。！？…]+[»”’"')\]\s]*$/u.test(text.slice(range.start, range.end))
+      const comparable = terminated && !range.uncertain
+      const complete = comparable && parts.length === 1 && parts[0].start === range.start && parts[0].end === range.end
+      if (!terminated) incompleteSentences += 1
+      if (range.uncertain) ambiguousSentences += 1
+      sentences.push({ ...range, id: sentences.length, block, sequence, comparable, complete, parts, words })
     }
   }
-  return { sentences, totalSentences }
+  return { sentences, totalSentences, incompleteSentences, ambiguousSentences }
 }
 
 function median(values) {
@@ -330,7 +425,27 @@ function phraseGroups(sentences) {
 }
 
 function urlRanges(value) {
-  return regexRanges(value, /(?:\bhttps?:\/\/|\bwww\.)[^\s<>"“”]+/giu)
+  return regexRanges(value, /(?:\bhttps?:\/\/|\bwww\.)[^\s<>"“”]+/giu).map(range => {
+    const url = value.slice(range.start, range.end)
+    // Terminal punctuation is part of the containing sentence, not an internal
+    // URL separator. Trim unmatched closing delimiters as well.
+    let end = url.length
+    let parentheses = 0, brackets = 0
+    for (const mark of url) {
+      if (mark === '(') parentheses++
+      else if (mark === ')') parentheses--
+      else if (mark === '[') brackets++
+      else if (mark === ']') brackets--
+    }
+    while (end > 0) {
+      const last = url[end - 1]
+      if (/[.,;:!?]/u.test(last)) end--
+      else if (last === ')' && parentheses < 0) { parentheses++; end-- }
+      else if (last === ']' && brackets < 0) { brackets++; end-- }
+      else break
+    }
+    return { start: range.start, end: range.start + end }
+  })
 }
 
 function punctuationSequence(sentence) {
@@ -362,11 +477,14 @@ export function reviewText(text, options = {}) {
     throw new Error('Use text of up to 32,000 characters.')
   if (!options || typeof options !== 'object') options = {}
   const locale = localeFor(options)
-  const words = tokens(text, 0, locale).length
+  const wordTokens = tokens(text, 0, locale)
+  const words = wordTokens.length
   const context = contextRanges(text, options)
-  const { sentences, totalSentences } = proseBlocks(text, context, locale)
+  const { sentences, totalSentences, incompleteSentences, ambiguousSentences } = proseBlocks(text, context, locale, wordTokens)
   const proseWords = sentences.reduce((sum, item) => sum + item.words.length, 0)
   const complete = sentences.filter(sentence => sentence.complete)
+  const comparable = sentences.filter(sentence => sentence.comparable)
+  const contextWords = Math.max(0, words - proseWords)
   const findings = []
   const outcomes = new Map()
   function check(key, state, reason, metrics) {
@@ -383,14 +501,17 @@ export function reviewText(text, options = {}) {
       kind, ranges: exact, ...(metrics && { metrics }) })
   }
   check('sample', 'Measured', words + ' submitted words; ' + proseWords + ' prose words after recognized contextual exclusions; ' +
-    sentences.length + ' eligible prose sentence segments out of ' + totalSentences + ' submitted segments. ' +
+    sentences.length + ' prose-containing segments out of ' + totalSentences + ' submitted segments. ' +
+    comparable.length + ' terminated prose segments with resolved boundaries are eligible for pattern comparisons; ' +
     complete.length + ' complete unexcluded prose segments are eligible for whole-sentence comparisons.' +
+    (incompleteSentences ? ' ' + incompleteSentences + ' unterminated prose segment(s) were not used for pattern comparisons.' : '') +
+    (ambiguousSentences ? ' ' + ambiguousSentences + ' segment(s) had unresolved abbreviation boundaries and were not used for pattern comparisons.' : '') +
     (complete.length < 6 ? ' The small sample limits length comparisons.' : ''),
-    { words, proseWords, totalSentences, eligibleSentences: sentences.length, completeSentences: complete.length })
+    { words, proseWords, contextWords, totalSentences, eligibleSentences: sentences.length, comparableSentences: comparable.length, completeSentences: complete.length, incompleteSentences, ambiguousSentences })
 
   for (const [key, ranges, reason] of [
     ['quotation', context.quotes, 'Recognized quotation markers identify text to read in context. Quotation marks alone do not verify a source.'],
-    ['format', context.formats, 'Recognized headings and list markers identify text to read in context. A plain-text line can be ambiguous.'],
+    ['format', context.formats, 'Recognized headings, lists, author–year citations, and bibliography entries identify text to read in context. Automatic recognition is conservative; citations do not verify sources.'],
   ]) {
     const metrics = { regions: ranges.length }
     if (ranges.length) {
@@ -399,10 +520,10 @@ export function reviewText(text, options = {}) {
     } else check(key, 'None found', 'No supported markers were recognized. Unmarked formatting or quotations may still be present.', metrics)
   }
 
-  const phrasing = phraseGroups(sentences)
+  const phrasing = phraseGroups(comparable)
   const repeated = new Map(), openings = new Map(), punctuation = new Map()
   let visibleOpenings = 0
-  for (const sentence of sentences) {
+  for (const sentence of comparable) {
     const { words, parts } = sentence
     if (sentence.complete) addGroup(repeated, words.map(word => word.value).join(' '),
       { sentence: sentence.id, start: sentence.start, end: sentence.end })
@@ -430,8 +551,8 @@ export function reviewText(text, options = {}) {
     { key: 'opening', groups: normalizedGroupEntries(openings), minimum: 3, eligible: visibleOpenings,
       required: 'prose sentences of seven or more words with an unexcluded opening',
       describe: item => item.count + ' eligible sentences start with the same three words. Parallel structure may be intentional.' },
-    { key: 'punctuation', groups: normalizedGroupEntries(punctuation), minimum: 4, eligible: sentences.length,
-      required: 'eligible prose sentences',
+    { key: 'punctuation', groups: normalizedGroupEntries(punctuation), minimum: 4, eligible: comparable.length,
+      required: 'comparable prose sentences with resolved boundaries',
       describe: item => item.count + ' sentences share the internal punctuation sequence “' + item.label + '”. Genre and grammatical structure may explain this.' },
   ]
   for (const { key, groups, minimum, eligible, required, describe } of configurations) {
@@ -537,7 +658,7 @@ export function reviewText(text, options = {}) {
   check('watermark', 'Unavailable', 'No watermark was checked; the exact generator-specific scheme and compatible verifier would be required.')
   check('history', 'Unavailable', 'Text alone does not establish draft history. Consult genuine recorded revisions separately and account for missing or unrecorded work.')
 
-  return { words, sentences: sentences.length, proseWords, totalSentences, findings,
+  return { words, sentences: sentences.length, proseWords, totalSentences, findings, contexts: context.contexts,
     checks: definitions.map(([key, title, description]) => ({ key, title, description, ...outcomes.get(key) })) }
 }
 
@@ -552,7 +673,7 @@ export function reviewHighlights(text, findings = []) {
   for (const finding of findings) {
     for (const range of finding.ranges ?? []) {
       const { start, end } = range
-      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > text.length) continue
+      if (!validContextRange(text, range)) continue
       at(start).push([finding.id, 1])
       at(end).push([finding.id, -1])
     }

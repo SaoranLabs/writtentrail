@@ -1,8 +1,11 @@
-import { reviewText, reviewHighlights } from './antonio.mjs'
-import { wordCount, rewriteChangePercent } from './review.mjs'
+import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-1'
+import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-1'
+import { checkFidelity } from './fidelity.mjs?v=20261224-1'
+import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-1'
+import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-1'
 import { MAX_TEXT, MODES, uid, defaultWorkspace, validateImportedWorkspace, addDraft, removeDraft, updateDraft, checkpoint,
   restoreVersion, withProposal, comparison, decide, decideAll, allReviewed, workspaceKey, loadWorkspace,
-  saveWorkspace, recoveryKeys, mergeBackup } from './workspace.mjs?v=20261223-3'
+  saveWorkspace, saveRecoveryOnly, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-1'
 
 const $=id=>document.getElementById(id)
 const $$=selector=>Array.from(document.querySelectorAll(selector))
@@ -19,9 +22,11 @@ const localSite=document.documentElement.dataset.writtentrailMode==='site'
 const tabId=uid()
 let session=null,storage=null,key=null,workspace=null,stamp=null,version=0,dirty=false,saveTask=null,conflict=false,userEpoch=0
 let currentPage='workspace',tool='checks',checkRun=null,focusedFinding=null,cleanView=false,decisionUndo=[],request=null,changeLimit=40
-let toastTimer,metricCache=null
-let storagePaused=false
+let toastTimer,metricCache=null,manualGuardCache=null
+let storagePaused=false,damagedStorage=false,legacyRaw=null
 const manualBuffers=new Map()
+const passageSelections=new Map(), contextChoices=new Map()
+let backupMode='copies', contextLimit=25
 let localAI=null,localStatusPending=false
 const authSignalKey='writtentrail.web.auth-event.v1'
 function broadcastAuth(userId){try{window.localStorage.setItem(authSignalKey,JSON.stringify({userId,stamp:uid()}))}catch{}}
@@ -38,25 +43,19 @@ const fmtDate=v=>new Date(v).toLocaleString(undefined,{dateStyle:'medium',timeSt
 const active=()=>workspace?.drafts.find(d=>d.id===workspace.activeId)??workspace?.drafts[0]
 const update=(d)=>{workspace=updateDraft(workspace,d);scheduleSave()}
 function toast(message){const t=$('toast');t.textContent=message;t.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.hidden=true,3800)}
+function savedNotice(message){toast(dirty?message+' — not yet saved to browser. Check the save status.':message+' — saved locally.')}
 function status(label,state='saved'){$('save-status').dataset.status=state;$('save-status').lastElementChild.textContent=label}
 function alertWorkspace(message){$('workspace-alert-text').textContent=message;setHidden('workspace-alert',false)}
 function requestStatus(message='',error=false){const e=$('request-status');e.textContent=message;e.classList.toggle('error',error)}
 function reviewStatus(message='',error=false){const e=$('review-status');e.textContent=message;e.classList.toggle('error',error)}
 function showManualPanel(open=false){setHidden('manual-panel',!open);$('manual-open').setAttribute('aria-expanded',String(open))}
 function getStorage(){try{const s=window.localStorage;s.length;return s}catch{return null}}
-function cleanRedundantJournals(previous) {
-  if(!storage||!previous)return
-  try {
-    for(const journal of recoveryKeys(storage,key)){
-      if(journal.stamp===previous && journal.key!==key+'.recovery.'+tabId)storage.removeItem(journal.key)
-    }
-  }catch{}
-}
 function refreshRecoveryNotice(){
   try{
-    if(storage&&key&&recoveryKeys(storage,key).some(journal=>journal.stamp!==stamp)){
+    if(storage&&key&&recoveryKeys(storage,key,{metadataOnly:true}).some(journal=>journal.stamp!==stamp)){
       alertWorkspace('Recovered copies are available in History if a previous tab was interrupted.')
-    }else setHidden('workspace-alert',true)
+    }else if(legacyRaw)alertWorkspace('The comparison engine was updated. Original text and proposals are preserved; previous incompatible decisions need review. Download the pre-update browser record in History if needed.')
+    else setHidden('workspace-alert',true)
   }catch{alertWorkspace('Your workspace was saved, but recovery records could not be checked. Export a backup before closing.')}
 }
 function pauseAfterStorageDeletion(){
@@ -77,14 +76,14 @@ function saveNow(){
     status('Not saved','error');alertWorkspace('Browser storage could not be read. Export a backup to keep your open work.');return
   }
   if(conflict){
-    try{saveWorkspace(storage,key,tabId,workspace,stamp,version)}catch{}
+    try{const result=saveRecoveryOnly(storage,key,tabId,workspace,version,{expectedStamp:stamp});if(!result.ok&&result.reason==='storage-cleared'){pauseAfterStorageDeletion();return}}catch{}
     status('Conflict — backup needed','error');return
   }
   try{
-    const previous=stamp
-    // Remove only copies that are identical to the already-saved shared workspace.
-    cleanRedundantJournals(previous)
+    // Keep journal-first writes even under a lock: older open releases may
+    // still write without that lock. Do not delete other tabs' recovery data.
     const saved=saveWorkspace(storage,key,tabId,workspace,stamp,version)
+    if(!saved.ok&&saved.reason==='storage-cleared'){pauseAfterStorageDeletion();return}
     if(!saved.ok){conflict=true;status('Conflict — backup needed','error');alertWorkspace('Another tab saved a different workspace. Your current changes have not replaced it. Export this copy or recover from History.');return}
     stamp=saved.stamp;version=saved.version;dirty=false;status(offline?'Saved in preview':'Saved locally');refreshRecoveryNotice()
   }catch(e){status('Not saved','error');alertWorkspace('Your work is still open, but browser storage could not save it. Export a backup now before closing.')}
@@ -99,7 +98,17 @@ function scheduleSave(){
     if(!saveTask)saveTask=navigator.locks.request(lockedKey,{mode:'exclusive'},()=>{if(epoch===userEpoch&&key===lockedKey)saveNow()}).catch(()=>{if(epoch===userEpoch&&key===lockedKey)saveNow()}).finally(()=>{if(epoch===userEpoch){saveTask=null;if(dirty&&!conflict&&storage&&$('save-status').dataset.status==='saving')saveNow()}})
   }else saveNow()
 }
-window.addEventListener('pagehide',()=>saveNow())
+window.addEventListener('beforeunload',event=>{
+  if(dirty||[...manualBuffers].some(([id,value])=>value.trim()&&value!==workspace?.drafts.find(d=>d.id===id)?.proposal)){
+    event.preventDefault();event.returnValue=''
+  }
+})
+window.addEventListener('pagehide',()=>{
+  if(!dirty||!workspace||storagePaused)return
+  if(navigator.locks?.request&&saveTask){
+    try{if(storage&&key&&(stamp===null||storage.getItem(key)!==null))saveRecoveryOnly(storage,key,tabId,workspace,version,{expectedStamp:stamp})}catch{}
+  }else saveNow()
+})
 window.addEventListener('storage',event=>{
   if(event.storageArea&&event.storageArea!==storage)return
   if(workspace&&(event.key===null||(event.key===key&&event.newValue===null))){
@@ -117,7 +126,7 @@ window.addEventListener('storage',event=>{
   }
 })
 function clearPrivateUI(){
-  manualBuffers.clear()
+  manualBuffers.clear();passageSelections.clear();contextChoices.clear()
   for(const id of ['original','manual-text','profile-edit-id','profile-name','profile-text','purpose','preserve'])$(id).value=''
   for(const id of ['check-highlight','criteria-list','diff-output','change-list','review-meta','history-list','history-drafts','profile-list','recovery-list','draft-select','profile','privacy-summary','request-status','review-status','check-freshness','highlight-label'])$(id).replaceChildren()
   for(const id of ['check-results','revision-results','workspace-alert'])setHidden(id,true)
@@ -125,17 +134,22 @@ function clearPrivateUI(){
   $('original-count').textContent='0 words · 0 characters';$('history-for').textContent='';$('toast').hidden=true
 }
 function loadForUser(user){
-  metricCache=null;clearPrivateUI();storage=getStorage();key=workspaceKey(user.id);stamp=null;version=0;conflict=false;dirty=false;storagePaused=false;checkRun=null;focusedFinding=null;cleanView=false;decisionUndo=[];changeLimit=40
+  metricCache=null;manualGuardCache=null;clearPrivateUI();storage=getStorage();key=workspaceKey(user.id);stamp=null;version=0;conflict=false;dirty=false;storagePaused=false;damagedStorage=false;legacyRaw=null;checkRun=null;focusedFinding=null;cleanView=false;decisionUndo=[];changeLimit=40
   try{
     const loaded=storage?loadWorkspace(storage,key):{workspace:defaultWorkspace(),stamp:null,version:0}
     workspace=loaded.workspace;stamp=loaded.stamp;version=loaded.version
     if(storage){
       status(stamp?'Saved locally':'Ready to write')
-      const journals=recoveryKeys(storage,key).filter(x=>x.stamp!==stamp)
-      if(journals.length)alertWorkspace('Recovered copies are available in History if a previous tab was interrupted.')
+      const journals=recoveryKeys(storage,key,{metadataOnly:true}).filter(x=>x.stamp!==stamp)
+      if(workspace.drafts.some(d=>d.reviewNeedsFreshReview||d.history.some(h=>h.reviewNeedsFreshReview)))try{
+        const raw=storage.getItem(key),saved=JSON.parse(raw)?.workspace
+        if(saved?.drafts?.some(d=>d.reviewPlanVersion!==workspace.drafts.find(x=>x.id===d.id)?.reviewPlanVersion||d.history?.some(h=>h.reviewPlanVersion===undefined)))legacyRaw=raw
+      }catch{}
+      if(legacyRaw)alertWorkspace('Updated review rules require fresh decisions on earlier proposals. Your original text and proposals are preserved. The pre-update browser record is available in History.')
+      else if(journals.length)alertWorkspace('Recovered copies are available in History if a previous tab was interrupted.')
       else setHidden('workspace-alert',true)
     }else{status('Not saved','error');alertWorkspace('Browser storage is unavailable. Export backups to avoid losing your work.')}
-  }catch(e){workspace=defaultWorkspace();conflict=true;status('Recovery needed','error');alertWorkspace('The saved workspace could not be read. Do not overwrite it; see History recovery and export the current draft.')}
+  }catch(e){workspace=defaultWorkspace();conflict=true;damagedStorage=true;status('Recovery needed','error');alertWorkspace('The saved workspace could not be read. Do not overwrite it; see History recovery and export the current draft.')}
 }
 async function api(path,options={}){
   if(localSite)throw Error('This browser-only site has no remote writing service. Your draft is unchanged.')
@@ -228,7 +242,7 @@ function renderDraftSelect(){
 }
 function switchDraft(id){
   if(!workspace.drafts.some(d=>d.id===id))return
-  workspace={...workspace,activeId:id};checkRun=null;focusedFinding=null;cleanView=false;decisionUndo=[];changeLimit=40
+  workspace={...workspace,activeId:id};checkRun=null;focusedFinding=null;cleanView=false;decisionUndo=[];changeLimit=40;contextLimit=25
   scheduleSave();renderWorkspace()
 }
 $('draft-select').addEventListener('change',()=>switchDraft($('draft-select').value))
@@ -244,6 +258,7 @@ $('original').addEventListener('input',()=>{
   const wasStale=d.proposal!==null&&d.basis!==d.original
   update({...d,original:v,updatedAt:Date.now()})
   renderCounts();if(checkRun){checkRun=null;renderChecks()}
+  passageSelections.delete(d.id);contextChoices.delete(d.id);renderAI()
   if(d.proposal!==null&&wasStale!==(d.basis!==v))renderRevision()
 })
 $('new-draft').addEventListener('click',()=>{
@@ -273,15 +288,17 @@ $('import-file').addEventListener('change',async()=>{
     scheduleSave();checkRun=null;decisionUndo=[];renderWorkspace();toast('Text imported without replacing another draft.')
   }catch(e){toast(e.message)}
 })
+function historyCapacity(d){return d.history.length<MAX_HISTORY||confirm('This draft already has '+MAX_HISTORY+' saved versions. The oldest version will be removed when a new version is saved. Export a backup first if you need to retain it. Continue?')}
 function saveVersion(){
   if(!active().original.trim()&&active().proposal===null){toast('Write something before saving a version.');return}
-  update(checkpoint(active(),'Manual checkpoint'));toast('Version saved.');if(currentPage==='history')renderHistory()
+  if(!historyCapacity(active()))return
+  update(checkpoint(active(),'Manual checkpoint'));savedNotice('Version captured');if(currentPage==='history')renderHistory()
 }
 $('save-version').addEventListener('click',saveVersion);$('history-save').addEventListener('click',saveVersion)
 async function copyText(text){
   try{await navigator.clipboard.writeText(text);toast('Copied.')}
   catch{
-    const field=document.createElement('textarea');field.value=text;field.setAttribute('aria-label','Copy text');field.style.position='fixed';field.style.left='-2000px';document.body.append(field)
+    const field=document.createElement('textarea');field.value=text;field.setAttribute('aria-label','Copy text');field.className='clipboard-fallback';document.body.append(field)
     field.select();try{if(!document.execCommand('copy'))throw Error();toast('Copied.')}catch{toast('Clipboard unavailable. Use Download instead.')}finally{field.remove()}
   }
 }
@@ -289,8 +306,9 @@ $('copy-original').addEventListener('click',()=>copyText(active().original))
 function download(text,name,mime='text/plain;charset=utf-8'){
   const url=URL.createObjectURL(new Blob([text],{type:mime}));const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000)
 }
-function backupDownload(w=workspace){
-  download(JSON.stringify(w,null,2),'WrittenTrail-backup-'+new Date().toISOString().slice(0,10)+'.json','application/json')
+function backupDownload(w=workspace,draftId=null){
+  try{download(serializeWorkspaceBackup(w,draftId?{draftId}:{}),'WrittenTrail-backup-'+(draftId?'draft-':'')+new Date().toISOString().slice(0,10)+'.json','application/json');return true}
+  catch(e){toast('Backup could not be exported. '+e.message);return false}
 }
 for(const id of ['backup-button','history-export','settings-export','safety-export'])$(id).addEventListener('click',()=>backupDownload())
 function badgeClass(state){
@@ -298,6 +316,37 @@ function badgeClass(state){
   if(s.includes('partial'))return 'partial';if(s.includes('pattern')||s.includes('match found'))return 'pattern'
   if(s.includes('none')||s.includes('measured')||s.includes('context'))return 'measured';return ''
 }
+function getContextChoices(d){
+  const prior=contextChoices.get(d.id)
+  if(prior?.text===d.original)return prior
+  const current={text:d.original,exclusions:[],inclusions:[]};contextChoices.set(d.id,current);return current
+}
+function selectOriginal(d){const el=$('original');return exactSelection(d.original,el.value,el.selectionStart,el.selectionEnd)}
+function renderContexts(r){
+  const d=active(),choices=getContextChoices(d),list=$('context-list'),contexts=r.contexts??[]
+  $('context-summary').textContent='Context review ('+contexts.length+' active ranges)'
+  list.replaceChildren()
+  const show=contexts.slice(0,contextLimit)
+  for(const c of show){
+    const snippet=d.original.slice(c.start,c.end)
+    const action=c.source==='manual'?btn('Remove context',()=>{choices.exclusions=choices.exclusions.filter(x=>!(x.start<c.end&&x.end>c.start&&x.kind===c.kind));runChecks()},'button small tertiary'):btn('Include in analysis',()=>{if(choices.inclusions.length>=100){$('context-status').textContent='Reset context overrides before adding more.';return}choices.inclusions.push({start:c.start,end:c.end});runChecks()},'button small tertiary')
+    list.append(listItem(c.kind+' · '+(c.source==='manual'?'marked by you':'automatic'),snippet.slice(0,220)+(snippet.length>220?'…':'')+' — '+c.reason,[action]))
+  }
+  if(!contexts.length)list.append(node('p','muted','No active context exclusions.'))
+  if(contexts.length>contextLimit)list.append(btn('Show '+Math.min(25,contexts.length-contextLimit)+' more ranges',()=>{contextLimit+=25;renderContexts(r)}))
+  $('reset-context').disabled=!choices.exclusions.length&&!choices.inclusions.length
+  $('context-status').textContent=choices.inclusions.length?choices.inclusions.length+' automatic context override(s).':''
+}
+$('mark-context').addEventListener('click',()=>{
+  const d=active(),selected=selectOriginal(d)
+  if(!selected){$('context-status').textContent='Select the exact source passage in the original draft first.';return}
+  const choices=getContextChoices(d)
+  if(choices.exclusions.length>=100){$('context-status').textContent='Reset some manual context ranges before adding more.';return}
+  const kind=$('context-kind').value
+  if(!choices.exclusions.some(c=>c.start===selected.start&&c.end===selected.end&&c.kind===kind))choices.exclusions.push({...selected,kind})
+  runChecks()
+})
+$('reset-context').addEventListener('click',()=>{contextChoices.delete(active().id);contextLimit=25;runChecks()})
 function renderChecks(){
   const d=active()
   $('check-language').value=d.options.language
@@ -319,7 +368,7 @@ function renderChecks(){
     }
     box.append(body);$('criteria-list').append(box)
   })
-  renderEvidence()
+  renderContexts(r);renderEvidence()
 }
 function renderEvidence(){
   if(!checkRun)return
@@ -333,7 +382,7 @@ function renderEvidence(){
 function runChecks(){
   const d=active()
   if(!d.original.trim()){toast('Add text to run the checks.');return}
-  try{checkRun={id:d.id,text:d.original,language:d.options.language,result:reviewText(d.original,{language:d.options.language})};focusedFinding=null;renderChecks()}
+  try{checkRun={id:d.id,text:d.original,language:d.options.language,result:reviewText(d.original,{language:d.options.language,...getContextChoices(d)})};focusedFinding=null;renderChecks()}
   catch(e){toast(e.message)}
 }
 $('run-checks').addEventListener('click',runChecks)
@@ -356,13 +405,13 @@ $('custom-target').addEventListener('change',()=>setOptions({custom:$('custom-ta
 $('amount').addEventListener('input',()=>setOptions({amount:Number($('amount').value)}))
 $('tone').addEventListener('change',()=>{const tone=$('tone').value;setOptions({tone,...(tone==='sample'?{}:{profileId:''})})})
 $('profile').addEventListener('change',()=>{const profileId=$('profile').value;setOptions({profileId,tone:profileId?'sample':active().options.tone==='sample'?'clear':active().options.tone})})
-for(const [id,name] of [['purpose','purpose'],['preserve','preserveTerms']])$(id).addEventListener('input',()=>{const d=active();update({...d,options:{...d.options,[name]:$(id).value}})})
+for(const [id,name] of [['purpose','purpose'],['preserve','preserveTerms']])$(id).addEventListener('input',()=>{const d=active();update({...d,options:{...d.options,[name]:$(id).value}});renderAI()})
 async function refreshLocalAI(){
   if(!localSite||session?.mode!=='site'||localStatusPending||request)return
   localStatusPending=true
   renderAI()
   try{
-    localAI??=await import('./local-ai.mjs')
+    localAI??=await import('./local-ai.mjs?v=20261224-1')
     const availability=await localAI.getLocalAIStatus()
     if(!availability||typeof availability.available!=='boolean'||typeof availability.message!=='string')throw Error('Invalid status')
     session.ai=availability
@@ -374,12 +423,31 @@ async function refreshLocalAI(){
 }
 $('recheck-ai').addEventListener('click',()=>void refreshLocalAI())
 window.addEventListener('focus',()=>void refreshLocalAI())
+function selectedPassage(d){
+  const selected=passageSelections.get(d.id)
+  return selected?.source===d.original?selected:{source:d.original,start:0,end:d.original.length}
+}
+$('revise-selection').addEventListener('click',()=>{
+  const d=active(),range=selectOriginal(d)
+  if(!range){toast('Select a paragraph or complete sentences in the original draft first.');return}
+  passageSelections.set(d.id,{source:d.original,...range});goTool('paraphrase',true);renderAI()
+})
+$('whole-draft').addEventListener('click',()=>{passageSelections.delete(active().id);renderAI()})
 function renderAI(){
   const d=active();if(!d)return
   const ai=session?.ai||{}
   $('ai-status-text').textContent=ai.message|| (ai.available?'AI service configured. Only the requested text and selected sample are sent.':'AI rewriting is not configured. Antonio Checks and manual comparisons are available.')
+  const selected=selectedPassage(d),source=d.original.slice(selected.start,selected.end)
+  const portion=selected.start!==0||selected.end!==d.original.length
+  $('passage-summary').textContent=(portion?'Selected passage':'Whole draft')+' · '+source.length.toLocaleString()+' characters'
+  $('passage-preview').textContent=portion?source:''
+  setHidden('passage-preview',!portion);$('whole-draft').disabled=!portion
+  const profile=d.options.tone==='sample'?workspace.profiles.find(p=>p.id===d.options.profileId):null
+  const preflight=localSite?preflightPassage(source,d.options,profile,LOCAL_LIMITS):(!source.trim()?'Add original text.':'')
+  $('preflight-status').textContent=preflight|| (d.options.amount===0?'0% retains the original exactly.':'Passage length and settings are eligible. Model availability may vary.')
+  $('preflight-status').classList.toggle('error',!!preflight)
   $('generate').textContent=request?'Working…':d.options.amount===0?'Keep original (0%)':localSite&&ai.setup?'Set up AI & generate':'Generate revision'
-  $('generate').disabled=!!request||(d.options.amount!==0&&(storagePaused||!ai.available||(localSite&&(!localAI||localStatusPending))))
+  $('generate').disabled=!!request||!!preflight||(d.options.amount!==0&&(storagePaused||!ai.available||(localSite&&(!localAI||localStatusPending))))
   setHidden('recheck-ai',!localSite);$('recheck-ai').disabled=!!request||localStatusPending
   setHidden('cancel',!request);setHidden('review-busy',!request);$('manual-open').disabled=!!request;$('compare-manual').disabled=!!request
 }
@@ -387,17 +455,21 @@ $('generate').addEventListener('click',async()=>{
   const d=active();if(!d.original.trim()){requestStatus('Add original text first.',true);return}
   if(request)return
   const options={...d.options};const profile=options.tone==='sample'?workspace.profiles.find(p=>p.id===options.profileId):null
+  const passage=selectedPassage(d),source=d.original.slice(passage.start,passage.end)
+  const preflight=localSite?preflightPassage(source,options,profile,LOCAL_LIMITS):''
+  if(preflight){requestStatus(preflight,true);return}
+  if(!historyCapacity(d))return
   if(options.amount===0){
-    update(withProposal(d,d.original,'ai',{rewriteAmount:{target:0,actual:0,status:'unchanged'},semantic:{status:'not-needed',note:'The text is unchanged.'},warnings:[]}));decisionUndo=[];cleanView=false;changeLimit=40;renderRevision();proposalReady('0% — original retained exactly.');return
+    update(withProposal(d,d.original,'ai',{scope:{start:passage.start,end:passage.end,revisionEnd:passage.end},rewriteAmount:{target:0,actual:0,status:'unchanged'},semantic:{status:'not-needed',note:'The text is unchanged.'},warnings:[]}));decisionUndo=[];cleanView=false;changeLimit=40;renderRevision();proposalReady('0% — original retained exactly.');return
   }
   if(!session?.ai?.available||(localSite&&(!localAI||localStatusPending))){requestStatus('AI rewriting is unavailable right now. You can still compare your own revision.',true);return}
-  saveNow();if(dirty){requestStatus('Save your workspace or export a backup before starting an AI request. Resolve any storage conflict in History.',true);return}
+  if(!saveTask)saveNow();if(dirty){requestStatus('Save your workspace or export a backup before starting an AI request. Resolve any storage conflict in History.',true);return}
   const controller=new AbortController()
-  request={controller,id:d.id,draft:d,source:d.original,proposal:d.proposal,updatedAt:d.updatedAt,epoch:userEpoch,userId:session.user.id};const ticket=request
+  request={controller,id:d.id,draft:d,source,passage,proposal:d.proposal,updatedAt:d.updatedAt,epoch:userEpoch,userId:session.user.id};const ticket=request
   renderAI();requestStatus(localSite&&session.ai.setup?'Preparing the browser’s on-device AI. This may require a model download. You may cancel at any time.':'Generating and checking your revision…')
   const timeout=setTimeout(()=>controller.abort('timeout'),localSite&&session.ai.setup?600000:180000)
   try{
-    const body={source:d.original,mode:options.mode,rewriteAmount:options.amount,tone:options.tone==='sample'&&!profile?'clear':options.tone,sample:profile?.text||'',purpose:options.purpose,preserveTerms:options.preserveTerms}
+    const body={source,mode:options.mode,rewriteAmount:options.amount,tone:options.tone==='sample'&&!profile?'clear':options.tone,sample:profile?.text||'',purpose:options.purpose,preserveTerms:options.preserveTerms}
     if(session.mode==='hosted'){
       const latest=await api('/api/session',{signal:controller.signal})
       if(ticket.epoch!==userEpoch||request!==ticket)return
@@ -416,7 +488,8 @@ $('generate').addEventListener('click',async()=>{
     if(!current||current!==ticket.draft){
       requestStatus('The draft changed while the request was running. No result was applied.',true);return
     }
-    update(withProposal(current,data.text,'ai',data))
+    const assembled=applyPassage(current.original,ticket.passage,data.text,MAX_TEXT)
+    update(withProposal(current,assembled.text,'ai',{...data,scope:assembled.scope}))
     if(active().id===current.id){decisionUndo=[];cleanView=false;changeLimit=40;renderRevision();proposalReady('Revision ready for your review. The original is unchanged.')}
     else toast('A revision is ready in '+current.title+'.')
   }catch(e){
@@ -435,7 +508,7 @@ $('manual-text').addEventListener('input',()=>{const d=active();if(d)manualBuffe
 $('compare-manual').addEventListener('click',()=>{
   const d=active(),value=$('manual-text').value
   if(!d.original.trim()||!value.trim()){reviewStatus('Add both the original and suggested text.',true);return}
-  try{update(withProposal(d,value,'manual',null));manualBuffers.delete(d.id);decisionUndo=[];changeLimit=40;cleanView=false;showManualPanel();reviewStatus('Manual comparison ready. It has not been checked by an AI model.');renderRevision()}catch(e){reviewStatus(e.message,true)}
+  try{if(!historyCapacity(d))return;update(withProposal(d,value,'manual',null));manualBuffers.delete(d.id);decisionUndo=[];changeLimit=40;cleanView=false;showManualPanel();reviewStatus('Manual comparison ready. It has not been checked by an AI model.');renderRevision()}catch(e){reviewStatus(e.message,true)}
 })
 function diffPart(container,part){
   if(!part.edited){container.append(document.createTextNode(part.before));return}
@@ -455,6 +528,7 @@ $('reject-all').addEventListener('click',()=>bulk('rejected'))
 $('undo-decision').addEventListener('click',()=>{const prior=decisionUndo.pop();if(prior!==undefined){const d=active();update({...d,decisions:prior,updatedAt:Date.now()});renderRevision()}})
 $('rebase').addEventListener('click',()=>{
   const d=active();if(!confirm('The original changed. Compare the existing proposal with the new original as a manual comparison? Earlier decisions will be reset, and a backup version is saved.'))return
+  if(!historyCapacity(d))return
   update(withProposal(d,d.proposal,'manual',null));decisionUndo=[];cleanView=false;renderRevision()
 })
 $('view-diff').addEventListener('click',()=>{cleanView=false;renderRevision()})
@@ -467,12 +541,40 @@ function renderRevision(){
   if(!exists)return
   const r=comparison(d);setHidden('stale-notice',!r.stale)
   const meta=$('review-meta');meta.replaceChildren()
+  if(r.needsFreshReview)meta.append(node('p','notice amber','Earlier review decisions are incompatible with the current comparison and were reset. Your original and proposal remain intact. Review again before using the result.'))
   const amount=d.review?.rewriteAmount
-  if(!metricCache||metricCache.basis!==d.basis||metricCache.proposal!==d.proposal)metricCache={basis:d.basis,proposal:d.proposal,percent:rewriteChangePercent(d.basis,d.proposal)}
+  const scope=d.review?.scope
+  const originalMetric=scope?d.basis.slice(scope.start,scope.end):d.basis
+  const proposalMetric=scope?d.proposal.slice(scope.start,scope.revisionEnd):d.proposal
+  if(!metricCache||metricCache.basis!==originalMetric||metricCache.proposal!==proposalMetric)metricCache={basis:originalMetric,proposal:proposalMetric,percent:rewriteChangePercent(originalMetric,proposalMetric)}
   const actual=metricCache.percent
-  const p=node('p');p.append(node('strong','',d.proposalKind==='ai'?'AI-assisted proposal':'Manual comparison'),document.createTextNode(amount?(' · Target '+amount.target+'% · Measured '+actual+'%'):(' · Measured wording change '+actual+'%')));meta.append(p)
-  if(d.proposalKind==='ai'){meta.append(node('p','',d.review?.semantic?.status==='checked'?'Meaning comparison completed; verify the proposed wording yourself.':d.proposal===d.basis?'The text is unchanged.':'Meaning comparison unavailable; verify the proposed wording yourself.'));if(d.review?.semantic?.note)meta.append(node('p','',d.review.semantic.note))}
+  const formatted=value=>value===null?'not measured (use shorter passages)':value+'%'
+  const p=node('p');p.append(node('strong','',d.proposalKind==='ai'?'AI-assisted proposal':'Manual comparison'),document.createTextNode(amount?(' · Target '+amount.target+'% · Measured '+formatted(actual)+(scope?' (passage)':'')):(' · Measured wording change '+formatted(actual))));meta.append(p)
+  if(actual===0&&originalMetric!==proposalMetric)meta.append(node('p','','0% word change does not mean identical text; review punctuation, capitalization or formatting differences.'))
+  if(amount&&amount.status==='outside-target')meta.append(node('p','', 'Target not reached. Meaning and protected details take priority.'))
+  if(d.proposalKind==='ai'&&r.count>0)meta.append(node('p','', 'Dependent generated edits are reviewed together to prevent inconsistent combinations.'))
+  if(!r.stale){
+    const acceptedMetric=r.final===d.proposal?actual:r.final===d.basis?0:scope?null:rewriteChangePercent(d.basis,r.final)
+    meta.append(node('p','metric-result','Accepted wording change'+(scope?' (passage)':'')+': '+formatted(acceptedMetric)))
+  }
+  if(d.proposalKind==='ai'){meta.append(node('p','',d.review?.semantic?.status==='checked'?'Meaning comparison completed; verify the proposed wording yourself.':d.proposal===d.basis?'The text is unchanged.':'Earlier verification is unavailable or no longer compatible. Re-review the proposed wording yourself.'));if(d.review?.semantic?.note)meta.append(node('p','',d.review.semantic.note))}
   for(const warning of d.review?.warnings??[])meta.append(node('p','',warning))
+  if(d.proposalKind==='manual'&&!r.stale){
+    const inspected=r.pending?d.proposal:r.final,terms=d.options.preserveTerms
+    if(!manualGuardCache||manualGuardCache.basis!==d.basis||manualGuardCache.inspected!==inspected||manualGuardCache.terms!==terms){
+      manualGuardCache={basis:d.basis,inspected,terms,warnings:inspected===d.basis?[]:checkFidelity(d.basis,inspected,terms)}
+    }
+    const warnings=manualGuardCache.warnings
+    if(warnings.length){
+      const details=node('details','criterion manual-warning')
+      const heading=node('summary','', 'Details to double-check ('+warnings.length+'; may be intentional)')
+      details.append(heading)
+      const body=node('div','criterion-body');body.append(node('p','',r.pending?'Potential differences in the proposed text. These are limited checks, not a meaning verdict.':'Potential differences in the accepted text. These are limited checks, not a meaning verdict.'))
+      for(const warning of warnings.slice(0,20))body.append(node('p','',warning))
+      if(warnings.length>20)body.append(node('p','','Additional details require shorter passages.'))
+      details.append(body);meta.append(details)
+    }
+  }
   $('review-count').textContent=r.count?r.accepted+' accepted · '+r.pending+' pending':'No edits'
   $('view-diff').classList.toggle('active',!cleanView);$('view-clean').classList.toggle('active',cleanView);$('view-diff').setAttribute('aria-pressed',String(!cleanView));$('view-clean').setAttribute('aria-pressed',String(cleanView))
   const output=$('diff-output');output.replaceChildren()
@@ -508,15 +610,20 @@ function renderHistory(){
   if(!workspace)return
   const d=active();$('history-drafts').replaceChildren(...workspace.drafts.map(item=>listItem(item.title,wordCount(item.original)+' words · '+fmtDate(item.updatedAt),[
     btn(item.id===d.id?'Current':'Open',()=>{switchDraft(item.id);goPage('history')}),
+    btn('Export draft',()=>backupDownload(workspace,item.id),'button small tertiary'),
     btn('Remove',()=>{if(!confirm('Remove this draft from this browser? Export a backup first if you need it.'))return;workspace=removeDraft(workspace,item.id);manualBuffers.delete(item.id);checkRun=null;decisionUndo=[];scheduleSave();renderWorkspace();renderHistory()},'button small tertiary')
   ])))
-  $('history-for').textContent=d.title+' · '+d.history.length+' saved versions'
-  $('history-list').replaceChildren(...d.history.map(h=>listItem(h.label,fmtDate(h.at)+' · '+wordCount(h.original)+' words',[
-    btn('Restore',()=>{if(confirm('Restore this version? Your current version will be saved first.')){update(restoreVersion(d,h.id));checkRun=null;decisionUndo=[];renderWorkspace();renderHistory();toast('Version restored.')}}),
+  $('history-for').textContent=d.title+' · '+d.history.length+' saved versions · limit '+MAX_HISTORY
+  $('history-list').replaceChildren(...d.history.map(h=>listItem(h.label,fmtDate(h.at)+' · '+wordCount(h.original)+' words'+(h.reviewNeedsFreshReview?' · review again after restoring':''),[
+    btn('Restore',()=>{if(confirm('Restore this version? Your current version will be saved first.')&&historyCapacity(d)){update(restoreVersion(d,h.id));passageSelections.delete(d.id);contextChoices.delete(d.id);checkRun=null;decisionUndo=[];renderWorkspace();renderHistory();savedNotice('Version restored')}}),
     btn('Download',()=>download(h.original,'draft-version.txt'),'button small tertiary')
   ])))
   if(!d.history.length)$('history-list').append(node('p','muted','No saved versions yet. Save a version before a major change.'))
   const recovery=$('recovery-list');recovery.replaceChildren()
+  if(legacyRaw)recovery.append(listItem('Pre-update browser record','Exact record from before the review engine update. Keep it privately if needed; standard import intentionally requires fresh review decisions.',[btn('Download pre-update record',()=>download(legacyRaw,'WrittenTrail-pre-update-record.json','application/json'))]))
+  try{for(const record of storage?unreadableWorkspaceRecords(storage,key):[]){
+    recovery.append(listItem(record.primary?'Damaged browser record':'Damaged recovery copy','Preserve this raw saved record for recovery. It is not a normal workspace backup.',[btn('Download raw record',()=>download(record.raw,'WrittenTrail-recovery-record.json','application/json'))]))
+  }}catch{}
   if(conflict){
     recovery.append(listItem(storagePaused?'Storage cleared — reload workspace':'Reload shared workspace',storagePaused?'Autosave is paused. Export your open work first, then reload.':'Export this tab’s copy first to reload the other saved workspace.',[btn('Export this copy',()=>backupDownload()),btn('Reload',()=>{
       if(!confirm('After exporting this tab’s copy, reload the shared workspace?'))return
@@ -524,20 +631,27 @@ function renderHistory(){
     })]))
   }
   try{
-    for(const journal of storage?recoveryKeys(storage,key).filter(x=>x.stamp!==stamp):[]){
-      recovery.append(listItem('Recovered browser copy',fmtDate(journal.at),[btn('Download backup',()=>backupDownload(journal.workspace)),btn('Remove copy',()=>{if(confirm('Remove this recovery copy?')){storage.removeItem(journal.key);renderHistory()}},'button small tertiary')]))
+    for(const journal of storage?recoveryKeys(storage,key):[]){
+      recovery.append(listItem(journal.stamp===stamp?'Matching recovery copy':'Recovered browser copy',fmtDate(journal.at)+(journal.stamp===stamp?' · matches the current saved workspace':''),[btn('Download backup',()=>backupDownload(journal.workspace)),btn('Remove copy',()=>{if(confirm('Remove this recovery copy? Export it first if needed and close other WrittenTrail tabs before removing recovery records.')){storage.removeItem(journal.key);renderHistory()}},'button small tertiary')]))
     }
   }catch{recovery.append(node('p','muted','Recovery records could not be read.'))}
 }
 $('recover-button').addEventListener('click',()=>goPage('history'))
-$('import-backup').addEventListener('click',()=>$('backup-file').click())
+$('import-backup').addEventListener('click',()=>{backupMode='copies';$('backup-file').click()})
+$('restore-backup').addEventListener('click',()=>{backupMode='restore';$('backup-file').click()})
 $('backup-file').addEventListener('change',async()=>{
-  const file=$('backup-file').files?.[0],epoch=userEpoch;$('backup-file').value='';if(!file)return
+  const file=$('backup-file').files?.[0],epoch=userEpoch,mode=backupMode;$('backup-file').value='';if(!file)return
   try{
-    if(file.size>5_000_000)throw Error('This backup is too large.')
+    if(file.size>MAX_BACKUP_BYTES)throw Error('This backup exceeds the 32 MiB import limit. Use separate draft backup files.')
     const parsed=JSON.parse(await file.text());if(epoch!==userEpoch||!workspace)return;const valid=validateImportedWorkspace(parsed)
-    if(!confirm('Import '+valid.drafts.length+' draft(s) from this trusted backup as separate drafts? Your current work is not overwritten. Imported AI proposals and incompatible comparison decisions require fresh manual review; verification receipts are not trusted.'))return
-    workspace=mergeBackup(workspace,parsed);scheduleSave();checkRun=null;decisionUndo=[];renderWorkspace();renderHistory();renderSettings();toast('Backup imported as new drafts. Re-review any imported AI proposals.')
+    const previous=workspace
+    const next=mode==='restore'?restoreBackup(parsed):mergeBackup(workspace,parsed)
+    if(mode==='restore'){
+      if(!confirm('Restore this entire workspace ('+valid.drafts.length+' drafts)? This replaces the currently open workspace and any unsent manual suggestion. Re-review imported AI proposals and incompatible decisions. Download a backup of the current workspace first?'))return
+      if(!backupDownload(previous))return
+      if(!confirm('Verify that the current workspace backup downloaded successfully. Restore the imported workspace now?'))return
+    }else if(!confirm('Import '+valid.drafts.length+' draft(s) from this trusted backup as separate drafts? Your current work is not overwritten. Imported AI proposals and incompatible comparison decisions require fresh manual review.'))return
+    workspace=next;checkRun=null;decisionUndo=[];passageSelections.clear();contextChoices.clear();if(mode==='restore'){manualBuffers.clear();legacyRaw=null;}scheduleSave();applyAppearance();renderWorkspace();renderHistory();renderSettings();savedNotice(mode==='restore'?'Workspace restored; re-review imported proposals':'Backup imported as copies; re-review imported proposals')
   }catch(e){toast('Import failed. '+e.message)}
 })
 function applyAppearance(){
@@ -567,6 +681,6 @@ $('profile-form').addEventListener('submit',e=>{
   if(!id&&workspace.profiles.length>=8){toast('A maximum of eight writing profiles is supported.');return}
   const profile={id:id||uid(),name,text}
   workspace={...workspace,profiles:id?workspace.profiles.map(p=>p.id===id?profile:p):[...workspace.profiles,profile]}
-  scheduleSave();resetProfileForm();renderSettings();renderOptions();toast('Writing profile saved.')
+  scheduleSave();resetProfileForm();renderSettings();renderOptions();savedNotice('Writing profile updated')
 })
 connect()

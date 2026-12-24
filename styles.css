@@ -25,3 +25,15 @@ input[type=text],input[type=password],input:not([type]),textarea,select{border:1
 
 /* Keep imported titles and unpredictable messages inside narrow panels. */
 #history-for,.list-item p,.review-meta,.status-line,.notice,.toast,.finding-button{overflow-wrap:anywhere}
+
+/* Context and excerpt controls: compact, readable at narrow widths. */
+.panel-bottom{gap:6px;flex-wrap:wrap}
+.passage-panel{border:1px solid var(--line);border-radius:9px;background:var(--surface);padding:12px;margin:12px 0}
+.passage-heading{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px}
+#passage-summary{font-size:12px;margin:6px 0}
+.passage-preview{max-height:110px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--subtle);border:1px solid var(--line);border-radius:7px;padding:9px;font-size:13px;margin:8px 0}
+.context-panel{margin-top:14px}.context-panel .control-line{margin:0}.context-panel .row-list{margin:0}.context-panel .list-item p{white-space:pre-wrap;overflow-wrap:anywhere}
+#workspace-alert{margin-top:0;margin-bottom:16px}.review-meta .metric-result{font-weight:650;color:var(--text)}
+@media(max-width:380px){.review-summary{gap:5px}.review-summary>div{padding:7px 6px}.panel-bottom .button{padding-inline:8px;font-size:11px}.passage-heading{flex-wrap:wrap}.view-controls{flex-wrap:wrap}}
+.clipboard-fallback{position:fixed;left:-2000px;top:0}
+.manual-warning{margin-top:10px;border-color:var(--amber);background:var(--amber-bg)}.manual-warning summary{font-weight:650;color:var(--amber)}

@@ -8,8 +8,8 @@
 <meta name="referrer" content="no-referrer">
 <title>WrittenTrail — Your words, your decisions.</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="./styles.css?v=20261223-3">
-<script type="module" src="./app.mjs?v=20261223-3"></script>
+<link rel="stylesheet" href="./styles.css?v=20261224-1">
+<script type="module" src="./app.mjs?v=20261224-1"></script>
 </head>
 <body>
 <header class="topbar">
@@ -39,6 +39,7 @@
     </div>
   </section>
   <div id="authenticated-app" hidden>
+    <div id="workspace-alert" role="alert" class="notice amber" hidden><span id="workspace-alert-text"></span><button class="button small secondary" id="recover-button">Recovery options</button></div>
     <section id="workspace-page" class="page active" aria-label="Writing workspace">
       <div class="page-top">
         <div class="project-heading">
@@ -47,7 +48,6 @@
         </div>
         <div class="page-actions"><button class="button tertiary" id="sample-button">Try example</button><button class="button secondary" id="import-button">Import text</button><button class="button secondary" id="backup-button">Export backup</button><input type="file" id="import-file" accept=".txt,.md,text/plain,text/markdown" hidden></div>
       </div>
-      <div id="workspace-alert" role="alert" class="notice amber" hidden><span id="workspace-alert-text"></span><button class="button small secondary" id="recover-button">Recovery options</button></div>
       <div class="studio">
         <section class="panel editor-panel" aria-labelledby="original-heading">
           <div class="panel-head">
@@ -57,7 +57,7 @@
           <label class="visually-hidden" for="original">Original draft</label>
           <textarea id="original" maxlength="32000" spellcheck="false" placeholder="Paste or start writing here. Your original stays yours."></textarea>
           <div class="editor-foot"><span id="original-count">0 words · 0 characters</span><span>Original is never replaced automatically</span></div>
-          <div class="panel-bottom"><button class="button secondary small" id="save-version">Save version</button><button class="button tertiary small" id="copy-original">Copy original</button></div>
+          <div class="panel-bottom"><button class="button secondary small" id="save-version">Save version</button><button class="button tertiary small" id="copy-original">Copy original</button><button class="button secondary small" id="revise-selection" type="button">Revise selection</button></div>
         </section>
         <section class="panel review-panel" aria-label="Writing tools">
           <div class="tool-tabs" role="tablist" aria-label="Writing tools">
@@ -73,9 +73,14 @@
             <div class="control-line"><label for="check-language">Text language</label><select id="check-language"><option value="en">English</option><option value="es">Spanish</option></select><span id="check-freshness" class="muted"></span></div>
             <div id="check-empty" class="empty-state"><span class="empty-icon" aria-hidden="true">Aa</span><h3>Inspect your draft</h3><p>Run the checklist to see specific passages, counts and explanations.</p></div>
             <div id="check-results" hidden>
-              <div class="review-summary"><div><strong id="finding-count">0</strong><span>pattern findings</span></div><div><strong id="coverage-count">—</strong><span>words analyzed</span></div><div><strong id="limited-count">0</strong><span>limited / unavailable</span></div></div>
+              <div class="review-summary"><div><strong id="finding-count">0</strong><span>displayed patterns</span></div><div><strong id="coverage-count">—</strong><span>words analyzed</span></div><div><strong id="limited-count">0</strong><span>limited / unavailable</span></div></div>
               <div class="section-label">Text evidence <span id="highlight-label" class="muted"></span></div>
               <div id="check-highlight" class="reading-area compact-reading" tabindex="0"></div>
+              <details class="options-panel context-panel" id="context-panel"><summary id="context-summary">Context review</summary><div class="option-controls">
+                <p class="fineprint">Review automatically recognized citations, references, quotations and formatting. Including a passage in analysis does not alter your writing. Context choices reset when the original changes or you reload.</p>
+                <div class="control-line"><label for="context-kind">Mark selected text as</label><select id="context-kind"><option value="quotation">Quotation</option><option value="citation">Citation</option><option value="reference">Reference</option><option value="format">List / heading</option></select><button id="mark-context" class="button small secondary" type="button">Mark selection</button><button id="reset-context" class="text-button" type="button">Reset context</button></div>
+                <div id="context-list" class="row-list"></div><p id="context-status" class="status-line" role="status"></p>
+              </div></details>
               <div class="section-label">13 criteria <button id="clear-highlight" class="text-button">Clear highlight</button></div>
               <div id="criteria-list" class="criteria-list"></div>
               <p class="fineprint">A matching pattern can occur in genuine writing. Missing evidence stays unavailable, never a penalty or a claim about authorship.</p>
@@ -88,7 +93,13 @@
               <button class="mode-button active" data-mode="rephrase" aria-pressed="true"><strong>Rephrase</strong><span>Natural clarity · 40%</span></button>
               <button class="mode-button" data-mode="deep" aria-pressed="false"><strong>Deep rewrite</strong><span>Structure &amp; flow · 70%</span></button>
             </div>
-            <details class="options-panel"><summary>Rewrite settings</summary>
+            <section class="passage-panel" aria-label="Passage to revise">
+              <div class="passage-heading"><strong>Passage</strong><button id="whole-draft" class="text-button" type="button">Use whole draft</button></div>
+              <p id="passage-summary" class="muted"></p><div id="passage-preview" class="passage-preview" hidden></div>
+              <p class="fineprint">For longer drafts, select a paragraph or complete sentences in the original, then click Revise selection. Everything outside that selection stays unchanged.</p>
+              <p id="preflight-status" class="status-line" role="status"></p>
+            </section>
+            <details class="options-panel" open><summary>Rewrite settings</summary>
               <div class="option-controls">
                 <div class="row-field"><label for="tone">Tone</label><select id="tone"><option value="clear">Clear</option><option value="formal">Formal</option><option value="casual">Casual</option><option value="sample">Match selected profile</option></select></div>
                 <div class="row-field"><label for="profile">Writing profile</label><select id="profile"><option value="">None — no sample used</option></select></div>
@@ -96,7 +107,7 @@
                 <div class="option-field"><label for="preserve">Keywords to preserve (one per line)</label><textarea id="preserve" maxlength="4000" rows="2" placeholder="Names, terms or exact phrases"></textarea></div>
                 <div class="option-field"><label class="checkbox-label"><input type="checkbox" id="custom-target"> Use custom rewrite percentage</label>
                   <div class="slider-wrap"><input id="amount" type="range" min="0" max="100" step="1" aria-label="Target wording change"><output id="amount-label" for="amount">40%</output></div>
-                  <p class="fineprint">Wording change is measured after rewriting. Exact meaning matters more than reaching a target.</p>
+                  <p class="fineprint">Target applies to the passage, using word-level edit distance. Actual measured change may differ. Meaning matters more than the target.</p>
                 </div>
               </div>
             </details>
@@ -106,11 +117,11 @@
             <div class="tool-next"><div><h3>Review before using any rewrite</h3><p id="paraphrase-next-text" class="muted">Color Review also works without AI. Compare your own suggested edits at any time.</p></div><button id="open-color-review" class="button secondary" type="button">Open Color Review</button></div>
           </section>
           <section id="revision-view" role="tabpanel" aria-labelledby="tab-revisions" hidden>
-            <div class="tool-toolbar"><div><h2>Color-coded comparison</h2><p class="muted">See every change, choose what to keep, and copy only the accepted text.</p></div></div>
+            <div class="tool-toolbar"><div><h2>Color-coded comparison</h2><p class="muted">See every change, choose what to keep, and copy only the accepted text. Previous incompatible review decisions may require re-review after an update or restore.</p></div></div>
             <div class="rewrite-actions"><button id="manual-open" class="button primary" type="button" aria-expanded="false" aria-controls="manual-panel">Compare my own revision</button><button id="open-paraphrase" class="button secondary" type="button">Go to Paraphrasing</button></div>
             <div id="review-busy" class="notice neutral" hidden>AI generation is in progress. Return to Paraphrasing to cancel, or wait before starting another comparison.</div>
             <div id="review-status" class="status-line" role="status"></div>
-            <div id="manual-panel" class="manual-panel" hidden><label for="manual-text">Your suggested revision</label><textarea id="manual-text" rows="5" maxlength="32000" placeholder="Paste your revised version here."></textarea><p class="fineprint">Unsaved suggested text stays in this open tab. Click Compare text to include the proposal in saved drafts and backups.</p><button id="compare-manual" class="button secondary">Compare text</button></div>
+            <div id="manual-panel" class="manual-panel" hidden><label for="manual-text">Your suggested revision</label><textarea id="manual-text" rows="5" maxlength="32000" placeholder="Paste your revised version here."></textarea><p class="fineprint">Suggested text is not saved until you click Compare text. Keep the tab open or compare before leaving.</p><button id="compare-manual" class="button secondary">Compare text</button></div>
             <div id="revision-empty" class="empty-state slim"><span class="empty-icon diff-icon" aria-hidden="true"><i></i><i></i><i></i></span><h3>Every change is visible</h3><p>Generate a proposal in Paraphrasing, or paste your own revised text above. Nothing changes until you accept it.</p></div>
             <div id="revision-results" hidden>
               <div id="stale-notice" class="notice amber" hidden>The original has changed since this comparison. Your earlier proposal is preserved. <button class="button small secondary" id="rebase">Compare against current draft</button></div>
@@ -127,9 +138,9 @@
       </div>
     </section>
     <section id="history-page" class="page" hidden aria-labelledby="history-heading">
-      <div class="page-heading"><div><h1 id="history-heading">Draft history</h1><p class="muted">Real saved versions of your writing. Restore a version without erasing your current work.</p></div><button class="button secondary" id="history-save">Save current version</button></div>
+      <div class="page-heading"><div><h1 id="history-heading">Draft history</h1><p class="muted">Real saved versions of your writing. Keep up to eight per draft; export a backup before older versions are replaced.</p></div><button class="button secondary" id="history-save">Save current version</button></div>
       <div class="content-grid"><section class="panel settings-panel"><h2>Your drafts</h2><div id="history-drafts" class="row-list"></div></section><section class="panel settings-panel"><h2>Saved versions</h2><p id="history-for" class="muted"></p><div id="history-list" class="row-list"></div></section></div>
-      <section class="panel settings-panel recovery-section"><h2>Recovery and backups</h2><p class="muted">Local browser storage is not cloud sync. Export your workspace before changing devices or clearing browser data.</p><div id="recovery-list" class="row-list"></div><div class="page-actions"><button class="button secondary" id="history-export">Export backup</button><button class="button secondary" id="import-backup">Import backup</button><input id="backup-file" type="file" accept=".json,application/json" hidden></div></section>
+      <section class="panel settings-panel recovery-section"><h2>Recovery and backups</h2><p class="muted">Local browser storage is not cloud sync. Export your workspace before changing devices or clearing browser data. Import copies without replacing current drafts, or restore an entire workspace after exporting your current work.</p><div id="recovery-list" class="row-list"></div><div class="page-actions"><button class="button secondary" id="history-export">Export backup</button><button class="button secondary" id="import-backup">Import copies</button><button class="button secondary" id="restore-backup">Restore workspace</button><input id="backup-file" type="file" accept=".json,application/json" hidden></div></section>
     </section>
     <section id="settings-page" class="page" hidden aria-labelledby="settings-heading">
       <div class="page-heading"><div><h1 id="settings-heading">Settings</h1><p class="muted">Control your writing experience and personal samples.</p></div></div>
@@ -162,7 +173,7 @@
         </section>
         <section class="panel settings-panel safety-card">
           <h2>Protect and recover your work</h2>
-          <p>Your drafts and versions are saved in this browser profile, not synced between devices. Export a backup regularly and before clearing browser data or switching devices. Backups are unencrypted files; store them somewhere private.</p>
+          <p>Your drafts and versions are saved in this browser profile, not synced between devices. Export a backup regularly and before clearing browser data or switching devices. Backups are unencrypted files; store them somewhere private. Restore only backups you trust.</p>
           <div class="page-actions"><button id="safety-export" class="button primary" type="button">Export workspace backup</button><button id="safety-history" class="button secondary" type="button">Manage drafts &amp; recovery</button></div>
           <p>In History, remove drafts or recovery copies individually. In Settings, delete writing profiles. Close other WrittenTrail tabs before deleting anything to avoid saving stale copies. If browser data is cleared while a tab is still open, WrittenTrail pauses autosave; export the open work only if needed, then reload. Browser site-data removal can affect other projects on this hostname and does not delete exported files or clipboard contents.</p>
           <div class="page-actions"><button id="safety-profiles" class="button secondary" type="button">Manage writing profiles</button></div>

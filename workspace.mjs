@@ -1,9 +1,12 @@
-import { reviewChangeGroups } from './review.mjs'
+import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-1'
 
 export const MAX_TEXT = 32_000
-const MAX_DRAFTS = 12
-const MAX_HISTORY = 8
-const MAX_PROFILES = 8
+export const MAX_DRAFTS = 12
+export const MAX_HISTORY = 8
+export const MAX_PROFILES = 8
+// A shared UTF-8 contract for downloads and uploads. Large workspaces can be
+// exported one draft at a time instead of producing an unusable backup.
+export const MAX_BACKUP_BYTES = 32 * 1024 * 1024
 const THEMES = ['system','light','dark']
 const SIZES = ['normal','large','compact']
 const modeTargets = { polish: 15, rephrase: 40, deep: 70 }
@@ -23,11 +26,11 @@ const cleanOptions = value => {
     preserveTerms: str(v.preserveTerms,4000), language: v.language==='es'?'es':'en' }
 }
 export function newDraft(title='Untitled draft', original='') {
-  return {id:uid(),title,original,proposal:null,basis:null,proposalKind:null,review:null,decisions:{},history:[],options:cleanOptions({}),updatedAt:Date.now()}
+  return {id:uid(),title,original,proposal:null,basis:null,proposalKind:null,review:null,decisions:{},reviewPlanVersion:REVIEW_PLAN_VERSION,decisionFingerprint:null,reviewNeedsFreshReview:false,history:[],options:cleanOptions({}),updatedAt:Date.now()}
 }
 function snapshot(draft,label) {
   return {id:uid(),label:label.slice(0,120),at:Date.now(),original:draft.original,proposal:draft.proposal,basis:draft.basis,
-    proposalKind:draft.proposalKind,review:draft.review,decisions:{...draft.decisions}}
+    proposalKind:draft.proposalKind,review:draft.review,decisions:{...draft.decisions},reviewPlanVersion:draft.reviewPlanVersion,decisionFingerprint:draft.decisionFingerprint,reviewNeedsFreshReview:draft.reviewNeedsFreshReview===true}
 }
 export function checkpoint(draft,label='Saved version') {
   const item=snapshot(draft,label)
@@ -38,12 +41,26 @@ export function restoreVersion(draft,id) {
   if(!item) return draft
   const saved=checkpoint(draft,'Before restore')
   return {...saved,original:item.original,proposal:item.proposal,basis:item.basis,proposalKind:item.proposalKind,
-    review:item.review,decisions:{...item.decisions},updatedAt:Date.now()}
+    review:item.review,decisions:{...item.decisions},reviewPlanVersion:item.reviewPlanVersion,decisionFingerprint:item.decisionFingerprint,reviewNeedsFreshReview:item.reviewNeedsFreshReview===true,updatedAt:Date.now()}
 }
 export function withProposal(draft,value,kind='manual',review=null) {
   if(!isText(value)) throw Error('Suggested text is too long.')
+  if(review?.scope&&!validReviewScope(review.scope,draft.original,value))throw Error('The selected excerpt does not match the returned revision. The original is unchanged.')
   const saved=checkpoint(draft,'Before new revision')
-  return {...saved,proposal:value,basis:draft.original,proposalKind:kind,review:cleanReview(review),decisions:{},updatedAt:Date.now()}
+  return {...saved,proposal:value,basis:draft.original,proposalKind:kind,review:cleanReview(review,draft.original,value),decisions:{},reviewPlanVersion:REVIEW_PLAN_VERSION,decisionFingerprint:null,reviewNeedsFreshReview:false,updatedAt:Date.now()}
+}
+// The fingerprint includes the exact comparison texts and group boundaries.
+// It is a compatibility check (not cryptographic evidence of authorship): it
+// prevents an old or differently segmented index from reviewing another edit.
+function groupFingerprint(groups) {
+  let h=2166136261,other=0x9e3779b9
+  const mix=value=>{h=Math.imul(h^value,16777619);other=Math.imul(other^value,2246822519)}
+  for(const group of groups) {
+    mix(group.before.length);mix(group.after.length);mix(group.edited?1:0)
+    for(let i=0;i<group.before.length;i++)mix(group.before.charCodeAt(i))
+    for(let i=0;i<group.after.length;i++)mix(group.after.charCodeAt(i))
+  }
+  return (h>>>0).toString(16).padStart(8,'0')+(other>>>0).toString(16).padStart(8,'0')
 }
 export function comparison(draft) {
   if(draft.proposal===null || draft.basis===null) return {groups:[],count:0,pending:0,accepted:0,rejected:0,final:draft.original,stale:false}
@@ -52,32 +69,45 @@ export function comparison(draft) {
   if(groups.map(g=>g.before).join('')!==basis || groups.map(g=>g.after).join('')!==proposal) {
     groups=[{before:basis,after:proposal,edited:basis!==proposal}]
   }
-  const marked=groups.map((g,index)=>({...g,index,decision:!g.edited?'unchanged':(['accepted','rejected'].includes(draft.decisions[index])?draft.decisions[index]:'pending')}))
+  const fingerprint=groupFingerprint(groups)
+  const compatible=draft.reviewPlanVersion===REVIEW_PLAN_VERSION&&draft.decisionFingerprint===fingerprint
+  const decisions=compatible?draft.decisions:{}
+  const marked=groups.map((g,index)=>({...g,index,decision:!g.edited?'unchanged':(['accepted','rejected'].includes(decisions[index])?decisions[index]:'pending')}))
   return {groups:marked,count:marked.filter(g=>g.edited).length,pending:marked.filter(g=>g.decision==='pending').length,
-    accepted:marked.filter(g=>g.decision==='accepted').length,rejected:marked.filter(g=>g.decision==='rejected').length,
+    accepted:marked.filter(g=>g.decision==='accepted').length,rejected:marked.filter(g=>g.decision==='rejected').length,fingerprint,
+    needsFreshReview:draft.reviewNeedsFreshReview===true||(!compatible&&Object.keys(draft.decisions??{}).length>0),
     final:marked.map(g=>g.decision==='accepted'?g.after:g.before).join(''),stale:draft.original!==basis}
 }
 export const allReviewed = draft => {const r=comparison(draft);return draft.proposal!==null && !r.stale && r.pending===0}
 export function decide(draft,index,decision) {
   const r=comparison(draft)
   if(r.stale || !r.groups.some(g=>g.edited && g.index===index)||!['accepted','rejected','pending'].includes(decision))return draft
-  const decisions={...draft.decisions}
+  const decisions=draft.reviewPlanVersion===REVIEW_PLAN_VERSION&&draft.decisionFingerprint===r.fingerprint?{...draft.decisions}:{}
   if(decision==='pending')delete decisions[index];else decisions[index]=decision
-  return {...draft,decisions,updatedAt:Date.now()}
+  const pending=r.groups.some(g=>g.edited&&!['accepted','rejected'].includes(decisions[g.index]))
+  return {...draft,decisions,reviewPlanVersion:REVIEW_PLAN_VERSION,decisionFingerprint:r.fingerprint,reviewNeedsFreshReview:r.needsFreshReview===true&&pending,updatedAt:Date.now()}
 }
 export function decideAll(draft,decision) {
   const r=comparison(draft)
   if(r.stale || !['accepted','rejected','pending'].includes(decision))return draft
-  return {...draft,decisions:decision==='pending'?{}:Object.fromEntries(r.groups.filter(g=>g.edited).map(g=>[g.index,decision])),updatedAt:Date.now()}
+  return {...draft,decisions:decision==='pending'?{}:Object.fromEntries(r.groups.filter(g=>g.edited).map(g=>[g.index,decision])),reviewPlanVersion:REVIEW_PLAN_VERSION,decisionFingerprint:r.fingerprint??null,reviewNeedsFreshReview:r.needsFreshReview===true&&decision==='pending',updatedAt:Date.now()}
 }
-function cleanReview(x) {
+function validReviewScope(scope,basis,proposal) {
+  if(!scope||!isText(basis)||!isText(proposal))return false
+  const {start,end,revisionEnd}=scope
+  return [start,end,revisionEnd].every(Number.isInteger)&&start>=0&&end>=start&&revisionEnd>=start&&end<=basis.length&&revisionEnd<=proposal.length&&
+    basis.slice(0,start)===proposal.slice(0,start)&&basis.slice(end)===proposal.slice(revisionEnd)
+}
+function cleanReview(x,basis,proposal) {
   if(!x || typeof x!=='object')return null
+  if(x.scope!==undefined&&!validReviewScope(x.scope,basis,proposal))return null
   // Only status metadata is retained, never untrusted HTML.
   const warnings=Array.isArray(x.warnings)?x.warnings.filter(w=>typeof w==='string').slice(0,20).map(w=>w.slice(0,500)):[]
   const a=x.rewriteAmount
   return {warnings, rewriteAmount:a&&Number.isFinite(a.target)&&Number.isFinite(a.actual)?
     {target:a.target,actual:a.actual,tolerance:Number.isFinite(a.tolerance)?a.tolerance:null,status:str(a.status,40)}:null,
-    semantic:x.semantic&&typeof x.semantic==='object'?{status:str(x.semantic.status,40),note:str(x.semantic.note,500)}:null}
+    semantic:x.semantic&&typeof x.semantic==='object'?{status:str(x.semantic.status,40),note:str(x.semantic.note,500)}:null,
+    ...(x.scope?{scope:{start:x.scope.start,end:x.scope.end,revisionEnd:x.scope.revisionEnd}}:{})}
 }
 function cleanDecisions(x) {
   if(!x||typeof x!=='object')return {}
@@ -86,8 +116,14 @@ function cleanDecisions(x) {
 function cleanRevision(x) {
   if(!x||!isText(x.original))return null
   const proposal=isText(x.proposal)&&isText(x.basis)?x.proposal:null
-  return {original:x.original,proposal,basis:proposal===null?null:x.basis,proposalKind:proposal===null?null:(x.proposalKind==='ai'?'ai':'manual'),
-    review:cleanReview(x.review),decisions:proposal===null?{}:cleanDecisions(x.decisions)}
+  const currentPlan=x.reviewPlanVersion===REVIEW_PLAN_VERSION
+  const decisionFingerprint=currentPlan&&typeof x.decisionFingerprint==='string'&&/^[0-9a-f]{16}$/.test(x.decisionFingerprint)?x.decisionFingerprint:null
+  const rawDecisions=cleanDecisions(x.decisions)
+  const normalized={original:x.original,proposal,basis:proposal===null?null:x.basis,proposalKind:proposal===null?null:(x.proposalKind==='ai'?'ai':'manual'),
+    review:proposal!==null&&currentPlan?cleanReview(x.review,x.basis,proposal):null,decisions:proposal===null||!decisionFingerprint?{}:rawDecisions,
+    reviewPlanVersion:REVIEW_PLAN_VERSION,decisionFingerprint,
+    reviewNeedsFreshReview:proposal!==null&&(x.reviewNeedsFreshReview===true||(!decisionFingerprint&&Object.keys(rawDecisions).length>0)||(!currentPlan&&Boolean(x.review)))}
+  return keepCompatibleManualDecisions(normalized)
 }
 function cleanDraft(x) {
   const main=cleanRevision(x)
@@ -158,9 +194,10 @@ function unverifyImportedRevision(revision) {
     // AI comparisons use different edit grouping from manual comparisons.
     // Even when indexes would happen to align, the imported receipt and review
     // are not proof that any edits were assessed. Require fresh decisions.
-    decisions:wasAI?{}:revision.decisions}
+    decisions:wasAI?{}:revision.decisions,decisionFingerprint:wasAI?null:revision.decisionFingerprint,
+    reviewNeedsFreshReview:revision.reviewNeedsFreshReview===true||(wasAI&&revision.proposal!==null)}
 }
-export function validateImportedWorkspace(x) {
+function assertWorkspaceShape(x) {
   assertImported(record(x)&&x.schema===1&&Array.isArray(x.drafts)&&x.drafts.length>0&&x.drafts.length<=MAX_DRAFTS,
     'This is not a valid WrittenTrail workspace backup')
   const draftIds=new Set()
@@ -195,17 +232,21 @@ export function validateImportedWorkspace(x) {
     validateOptional(x.settings,'theme',value=>THEMES.includes(value),'The backup has an invalid theme')
     validateOptional(x.settings,'readingSize',value=>SIZES.includes(value),'The backup has an invalid reading size')
   }
+}
+export function validateImportedWorkspace(x) {
+  assertWorkspaceShape(x)
   const valid=validateWorkspace(x)
-  return {...valid,drafts:valid.drafts.map(d=>({...unverifyImportedRevision(d),history:d.history.map(unverifyImportedRevision)}))}
+  return {...valid,drafts:valid.drafts.map(d=>({...keepCompatibleManualDecisions(unverifyImportedRevision(d)),history:d.history.map(v=>keepCompatibleManualDecisions(unverifyImportedRevision(v)))}))}
 }
 function keepCompatibleManualDecisions(revision) {
   const indexes=Object.keys(revision.decisions)
   if(indexes.length) {
-    const edited=new Set(comparison(revision).groups.filter(g=>g.edited).map(g=>String(g.index)))
+    const compare=comparison(revision)
+    const edited=new Set(compare.groups.filter(g=>g.edited).map(g=>String(g.index)))
     // An external backup may have used another browser's text segmenter.
     // If an index no longer refers to an actual edit, re-review rather than
     // silently applying decisions to a mismatched set of groups.
-    if(indexes.some(index=>!edited.has(index)))return {...revision,decisions:{}}
+    if(compare.fingerprint!==revision.decisionFingerprint||indexes.some(index=>!edited.has(index)))return {...revision,decisions:{},decisionFingerprint:null,reviewNeedsFreshReview:true}
   }
   return revision
 }
@@ -224,22 +265,62 @@ export function removeDraft(workspace,id) {
 export function updateDraft(workspace,draft) {
   return {...workspace,drafts:workspace.drafts.map(d=>d.id===draft.id?draft:d)}
 }
-export function mergeBackup(workspace,incoming) {
-  const valid=validateImportedWorkspace(incoming)
-  if(workspace.drafts.length+valid.drafts.length>MAX_DRAFTS)throw Error('Not enough room to import all drafts. Export your existing workspace first and remove drafts if needed.')
-  const ids=new Map(valid.profiles.map(p=>[p.id,uid()]))
-  if(workspace.profiles.length+valid.profiles.length>MAX_PROFILES)throw Error('Not enough room for all writing profiles. Nothing was changed.')
-  const imported=valid.drafts.map(d=>({...keepCompatibleManualDecisions(d),id:uid(),title:(d.title+' (imported)').slice(0,120),
-    history:d.history.map(keepCompatibleManualDecisions),options:{...d.options,profileId:ids.get(d.options.profileId)||''}}))
-  return {...workspace,drafts:[...imported,...workspace.drafts],activeId:imported[0].id,
-    profiles:[...workspace.profiles,...valid.profiles.map(p=>({...p,id:ids.get(p.id)}))]}
+function isUnusedPlaceholder(workspace) {
+  if(workspace.drafts.length!==1||workspace.profiles.length!==0)return false
+  const d=workspace.drafts[0]
+  return d.title==='Untitled draft'&&d.original===''&&d.proposal===null&&d.basis===null&&!d.review&&
+    d.history.length===0&&Object.keys(d.decisions).length===0&&JSON.stringify(d.options)===JSON.stringify(cleanOptions({}))
 }
-export function parseEnvelope(value) {
-  if(!value)return null
+// Restoration validates the entire backup before the caller replaces anything.
+// Imported AI receipts and review plans are deliberately unverified, but the
+// original draft titles, identifiers, settings, text and version history remain.
+export const restoreBackup = incoming=>validateImportedWorkspace(incoming)
+export function mergeBackup(workspace,incoming,{replaceEmpty=false}={}) {
+  const valid=validateImportedWorkspace(incoming)
+  if(isUnusedPlaceholder(workspace)&&(replaceEmpty||workspace.drafts.length+valid.drafts.length>MAX_DRAFTS))return valid
+  if(workspace.drafts.length+valid.drafts.length>MAX_DRAFTS)throw Error('Not enough room to import all drafts. Export your existing workspace first and remove drafts if needed.')
+  const ids=new Map(),profiles=[...workspace.profiles]
+  for(const p of valid.profiles) {
+    // Draft-by-draft backup files may share the same writing sample. Exact
+    // matches need not consume additional profile slots.
+    const existing=profiles.find(profile=>profile.name===p.name&&profile.text===p.text)
+    const id=existing?.id??uid();ids.set(p.id,id)
+    if(!existing)profiles.push({...p,id})
+  }
+  if(profiles.length>MAX_PROFILES)throw Error('Not enough room for all writing profiles. Nothing was changed.')
+  const imported=valid.drafts.map(d=>({...d,id:uid(),title:(d.title+' (imported)').slice(0,120),
+    options:{...d.options,profileId:ids.get(d.options.profileId)||''}}))
+  return {...workspace,drafts:[...imported,...workspace.drafts],activeId:imported[0].id,
+    profiles}
+}
+export function serializeWorkspaceBackup(workspace,{draftId,includeAllProfiles=true}={}) {
+  let backup=workspace
+  if(draftId!==undefined) {
+    const draft=workspace.drafts.find(d=>d.id===draftId)
+    if(!draft)throw Error('That draft is no longer available to export.')
+    // Split private workspace backups must not lose unused writing samples.
+    // A caller exporting only the selected draft can explicitly omit unrelated
+    // profiles, while retaining the profile referenced by that draft.
+    backup={...workspace,activeId:draft.id,drafts:[draft],profiles:workspace.profiles.filter(p=>includeAllProfiles||p.id===draft.options.profileId)}
+  }
+  // Use the very same raw shape validator as import, without converting valid
+  // local review metadata into imported (unverified) metadata during export.
+  assertWorkspaceShape(backup)
+  const serialized=JSON.stringify(backup)
+  if(new TextEncoder().encode(serialized).byteLength>MAX_BACKUP_BYTES)throw Error('This backup exceeds the 32 MiB import limit. Export individual draft backups instead.')
+  return serialized
+}
+function parseStoredEnvelope(value,normalize) {
+  if(value===null||value===undefined)return null
   const data=JSON.parse(value)
   if(!data || typeof data.stamp!=='string'||!Number.isInteger(data.version)||data.version<1)throw Error('Saved workspace metadata is damaged.')
-  return {...data,workspace:validateWorkspace(data.workspace)}
+  // A malformed local record must remain recoverable: do not silently discard
+  // text-bearing versions or profiles and later overwrite the damaged record.
+  // The raw shape validator is backward-compatible with omitted optional fields.
+  assertWorkspaceShape(data.workspace)
+  return normalize?{...data,workspace:validateWorkspace(data.workspace)}:data
 }
+export const parseEnvelope=value=>parseStoredEnvelope(value,true)
 export function workspaceKey(userId) {
   if(!validId(userId))throw Error('Invalid workspace identity.')
   return 'writtentrail.web.v1.'+userId
@@ -250,34 +331,96 @@ export function loadWorkspace(storage,key) {
 }
 // Each browser tab has its own recovery journal. A save only replaces the shared
 // copy when the observed stamp matches; callers use Web Locks when available.
-export function saveWorkspace(storage,key,tabId,workspace,expectedStamp,expectedVersion) {
+function makeEnvelope(workspace,expectedVersion) {
+  // Reject malformed state before writing *either* copy. Never make a good
+  // saved workspace unrecoverable by replacing it with invalid data.
+  assertWorkspaceShape(workspace)
   const now=Date.now()
-  const envelope={stamp:uid(),version:expectedVersion+1,at:now,workspace}
+  return {stamp:uid(),version:expectedVersion+1,at:now,workspace}
+}
+export function saveRecoveryOnly(storage,key,tabId,workspace,expectedVersion,{expectedStamp=null}={}) {
+  if(expectedStamp!==null&&storage.getItem(key)===null)return {ok:false,reason:'storage-cleared',journal:null}
+  const journal=key+'.recovery.'+tabId
+  storage.setItem(journal,JSON.stringify(makeEnvelope(workspace,expectedVersion)))
+  return {ok:true,journal}
+}
+export function saveWorkspace(storage,key,tabId,workspace,expectedStamp,expectedVersion,{exclusive=false}={}) {
+  const envelope=makeEnvelope(workspace,expectedVersion)
   const serialized=JSON.stringify(envelope)
   const journal=key+'.recovery.'+tabId
+  const currentRaw=storage.getItem(key)
+  if(currentRaw===null&&expectedStamp!==null)return {ok:false,reason:'storage-cleared',journal:null}
   let current
-  try{current=parseEnvelope(storage.getItem(key))}catch{storage.setItem(journal,serialized);return {ok:false,reason:'conflict',journal}}
-  if((current?.stamp??null)!==expectedStamp) {
+  // The save path only needs the verified envelope metadata. Do not re-run
+  // every saved text comparison on each keystroke merely to check a stamp.
+  try{current=parseStoredEnvelope(currentRaw,false)}catch{storage.setItem(journal,serialized);return {ok:false,reason:'conflict',journal}}
+  if((current?.stamp??null)!==expectedStamp||(current?.version??0)!==expectedVersion) {
     storage.setItem(journal,serialized)
     return {ok:false,reason:'conflict',journal}
   }
-  // Keep a recoverable copy until the shared write is verified. LocalStorage
-  // is bounded; if its quota is hit the caller reports unsaved and offers export.
-  storage.setItem(journal,serialized)
-  storage.setItem(key,serialized)
-  if(parseEnvelope(storage.getItem(key))?.stamp!==envelope.stamp)return {ok:false,reason:'conflict',journal}
+  if(exclusive) {
+    // All shared writes MUST use the same exclusive lock to take this path.
+    // setItem is atomic on failure; replacing the shared record directly avoids
+    // requiring two full workspace copies. Preserve non-identical journals.
+    try{if(currentRaw!==null&&storage.getItem(journal)===currentRaw)storage.removeItem(journal)}catch{}
+    try{storage.setItem(key,serialized)}catch(error){
+      // If the shared write fails, try to leave the unsaved work recoverable.
+      // Never delete previous unique recovery material to make quota space.
+      try{storage.setItem(journal,serialized)}catch{}
+      throw error
+    }
+  }else {
+    // Without an exclusive lock, always retain a separate journal in case a
+    // concurrent writer replaces the shared copy after our stamp check.
+    storage.setItem(journal,serialized)
+    // A competing legacy tab can commit while the potentially large recovery
+    // record is being written. Check again before replacing shared storage.
+    // There is still no atomic compare-and-set without Web Locks; retain this
+    // tab's distinct journal to recover from a later overwrite.
+    const nowRaw=storage.getItem(key)
+    if(nowRaw===null&&currentRaw!==null){
+      try{if(storage.getItem(journal)===serialized)storage.removeItem(journal)}catch{}
+      return {ok:false,reason:'storage-cleared',journal:null}
+    }
+    if(nowRaw!==currentRaw)return {ok:false,reason:'conflict',journal}
+    storage.setItem(key,serialized)
+  }
+  // Exact-byte verification also catches a write with the same stamp but
+  // different contents, without re-parsing a large workspace a second time.
+  const committed=storage.getItem(key)
+  if(committed===null&&expectedStamp!==null)return {ok:false,reason:'storage-cleared',journal:exclusive?null:journal}
+  if(committed!==serialized){
+    if(exclusive)storage.setItem(journal,serialized)
+    return {ok:false,reason:'conflict',journal}
+  }
   // Keep this tab's journal until a clean close/new load so concurrent writes
   // cannot silently erase recovery material.
-  return {ok:true,stamp:envelope.stamp,version:envelope.version,at:now,journal}
+  return {ok:true,stamp:envelope.stamp,version:envelope.version,at:envelope.at,journal:exclusive?null:journal}
 }
-export function recoveryKeys(storage,key) {
+export function recoveryKeys(storage,key,{metadataOnly=false}={}) {
   const results=[]
   for(let i=0;i<storage.length;i++) {
     const k=storage.key(i)
     if(k?.startsWith(key+'.recovery.'))try{
-      const entry=parseEnvelope(storage.getItem(k))
-      if(entry)results.push({key:k,at:entry.at,stamp:entry.stamp,workspace:entry.workspace})
+      const entry=parseStoredEnvelope(storage.getItem(k),!metadataOnly)
+      if(entry)results.push({key:k,at:entry.at,stamp:entry.stamp,...(!metadataOnly?{workspace:entry.workspace}:{})})
     }catch{}
   }
   return results.sort((a,b)=>b.at-a.at)
+}
+
+// If an envelope is damaged, keep its original bytes available for manual
+// recovery rather than presenting a silently truncated valid document.
+export function unreadableWorkspaceRecords(storage,key) {
+  const results=[]
+  const keys=[key]
+  for(let i=0;i<storage.length;i++) {
+    const name=storage.key(i)
+    if(name?.startsWith(key+'.recovery.'))keys.push(name)
+  }
+  for(const name of keys) {
+    const raw=storage.getItem(name)
+    if(raw!==null)try{parseStoredEnvelope(raw,false)}catch{results.push({key:name,raw,primary:name===key})}
+  }
+  return results
 }

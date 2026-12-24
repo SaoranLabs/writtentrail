@@ -1,5 +1,5 @@
-import { diffText } from './engine.mjs'
-import { sentenceRanges } from './sentences.mjs'
+import { diffText } from './engine.mjs?v=20261224-1'
+import { sentenceRanges } from './sentences.mjs?v=20261224-1'
 
 const wordSegmenter = typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'word' })
@@ -7,6 +7,10 @@ const wordSegmenter = typeof Intl.Segmenter === 'function'
 const sentenceSegmenter = typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'sentence' })
   : null
+// Saved numeric group decisions are only valid for the plan which generated
+// their indexes. Changing the coupling algorithm requires a new version.
+export const REVIEW_PLAN_VERSION = 2
+const MAX_EXACT_WORD_CELLS = 4_000_000
 
 export function wordCount(text) {
   if (!wordSegmenter) return (text.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) ?? []).length
@@ -19,9 +23,11 @@ export function wordCount(text) {
 
 function wordsForComparison(text) {
   const normalized = text.normalize('NFC').toLowerCase()
-  const words = wordSegmenter
-    ? Array.from(wordSegmenter.segment(normalized)).filter(word => word.isWordLike).map(word => word.segment)
-    : normalized.match(/[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*/gu) ?? []
+  let words
+  if (wordSegmenter) {
+    words = []
+    for (const part of wordSegmenter.segment(normalized)) if (part.isWordLike) words.push(part.segment)
+  } else words = normalized.match(/[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*/gu) ?? []
   return words.map(word => word.replace(/\p{P}/gu, ''))
 }
 
@@ -48,6 +54,11 @@ function wordEdits(before, after) {
       distance = Math.max(left.length, right.length)
       indels = Math.abs(delta)
     } else {
+      // An exact score should never freeze the editor on a large pasted
+      // replacement. Return unavailable rather than inventing a percentage.
+      // Small excerpts and ordinary edits with shared prefixes/suffixes still
+      // use the exact same metric.
+      if (left.length * right.length > MAX_EXACT_WORD_CELLS) return null
       // Smaller row reduces memory overhead.  Indels remain symmetric.
       if (right.length > left.length) [left, right] = [right, left]
       const stride = left.length + right.length + 1, indelCost = stride + 1
@@ -75,14 +86,16 @@ function wordEdits(before, after) {
 
 export function rewriteChangeMetrics(original, revision) {
   const before = wordsForComparison(original), after = wordsForComparison(revision)
-  const { distance, added, removed, replaced } = wordEdits(before, after)
+  const edits = wordEdits(before, after)
+  const { distance, added, removed, replaced } = edits ?? {distance:null,added:null,removed:null,replaced:null}
   const a = original.normalize('NFC').match(/\p{P}/gu) ?? []
   const b = revision.normalize('NFC').match(/\p{P}/gu) ?? []
   const punctuationLayout = text => text.normalize('NFC').toLowerCase().replace(/[\p{L}\p{M}\p{N}]+/gu, 'w').replace(/\s+/gu, '')
   const sameWording = distance === 0
   const punctuationChanged = a.join('') !== b.join('') || (sameWording && punctuationLayout(original) !== punctuationLayout(revision) && (a.length > 0 || b.length > 0))
   return {
-    percent: Math.round(100 * distance / (Math.max(before.length, after.length) || 1)),
+    exact: edits !== null,
+    percent: edits ? Math.round(100 * distance / (Math.max(before.length, after.length) || 1)) : null,
     originalWords: before.length, revisionWords: after.length,
     added, removed, replaced, distance,
     // Punctuation is reported separately from word-level changes. It is not a
@@ -139,24 +152,6 @@ export function mapSourceRange(groups, start, end) {
   return null
 }
 
-function unchangedRangeMap(before, after) {
-  if (before === after) return (start, end) => ({ start, end })
-  const spans = []
-  let oldOffset = 0
-  let newOffset = 0
-  for (const { kind, text } of diffText(before, after)) {
-    if (kind === 'same') spans.push({ start: oldOffset, end: oldOffset + text.length, shift: newOffset - oldOffset })
-    if (kind !== 'added') oldOffset += text.length
-    if (kind !== 'removed') newOffset += text.length
-  }
-  return (start, end) => {
-    const available = spans.filter(span => start >= span.start && end <= span.end)
-    // A zero-width edit at an insertion can align to either side. Let the user review it again.
-    if (available.length !== 1) return null
-    return { start: start + available[0].shift, end: end + available[0].shift }
-  }
-}
-
 function reviewComparison(before, after, coupleEdits = false) {
   const parts = changeGroups(diffText(before, after))
   const edits = parts.filter(part => part.edited)
@@ -166,20 +161,89 @@ function reviewComparison(before, after, coupleEdits = false) {
   return parts
 }
 
-function reviewSentencePairs(before, after, generated) {
+// Keep untouched leading/trailing text outside the decision, but couple all
+// changed parts across the region. The color diff remains visible even when
+// accepting a subset would leave an incoherent hybrid.
+function atomicComparison(before, after) {
+  const parts = changeGroups(diffText(before, after))
+  const first = parts.findIndex(part => part.edited)
+  if (first < 0) return parts
+  let last = parts.length - 1
+  while (!parts[last].edited) last--
+  if (first === last) return parts
+  const coupled = parts.slice(first, last + 1)
+  return [...parts.slice(0, first), {
+    before: coupled.map(part => part.before).join(''),
+    after: coupled.map(part => part.after).join(''),
+    edited: true, parts: coupled,
+  }, ...parts.slice(last + 1)]
+}
+
+// Exact moved/duplicated sentences must not be paired positionally. In
+// ambiguous multi-sentence rewrites, require stable local word anchors on
+// both sides of each changed sentence. This is a conservative alignment
+// heuristic, NOT a semantic test or guarantee of independent manual edits.
+function uncertainSentenceAlignment(before, after) {
+  const toSentences = text => sentenceRanges(text).map(({start,end}) => text.slice(start,end))
+  const left = toSentences(before), right = toSentences(after)
+  if (left.length !== right.length) return true
+  const changed = new Set(left.flatMap((value,i) => value !== right[i] ? [i] : []))
+  if (changed.size < 2) return false
+  // Bounded work and conservative fallback for especially large revisions.
+  if (left.length > 256) return true
+  const words = text => text.normalize('NFC').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? []
+  const a = left.map(words), b = right.map(words)
+  const signatures = list => list.map(row => row.join(' '))
+  const l = signatures(a), r = signatures(b)
+  const uniqueIndex = list => {
+    const indexes = new Map()
+    for (const [i, value] of list.entries()) indexes.set(value, indexes.has(value) ? -1 : i)
+    return indexes
+  }
+  const lIndex = uniqueIndex(l), rIndex = uniqueIndex(r)
+  for (const i of changed) {
+    if (lIndex.get(l[i]) === -1 || rIndex.get(r[i]) === -1 ||
+        (lIndex.has(r[i]) && lIndex.get(r[i]) !== i) ||
+        (rIndex.has(l[i]) && rIndex.get(l[i]) !== i)) return true
+  }
+  const ownerMap = list => {
+    const owners = new Map()
+    for (const [i, row] of list.entries()) for (const word of new Set(row)) {
+      if (word.length < 3) continue
+      owners.set(word, owners.has(word) ? -1 : i)
+    }
+    return owners
+  }
+  const anchored = (source, revision) => {
+    const owners = ownerMap(source)
+    for (const i of changed) {
+      let own = false
+      for (const word of revision[i]) {
+        const owner = owners.get(word)
+        if (owner === i) own = true
+        else if (changed.has(owner)) return false
+      }
+      if (!own) return false
+    }
+    return true
+  }
+  return !anchored(a,b) || !anchored(b,a)
+}
+
+function reviewSentencePairs(before, after) {
   if (before === after) return reviewComparison(before, after)
   const left = sentenceRanges(before)
   const right = sentenceRanges(after)
   // Without aligned sentence boundaries, keep this paragraph together rather
   // than allowing a sentence split or merge to be undone in fragments.
-  if (left.length !== right.length) return reviewComparison(before, after, true)
+  if (left.length !== right.length) return atomicComparison(before, after)
   const groups = []
   let leftEnd = 0
   let rightEnd = 0
   for (const [index, original] of left.entries()) {
     const revision = right[index]
     groups.push(...reviewComparison(before.slice(leftEnd, original.start), after.slice(rightEnd, revision.start)))
-    groups.push(...reviewComparison(before.slice(original.start, original.end), after.slice(revision.start, revision.end), generated))
+    groups.push(...reviewComparison(before.slice(original.start, original.end), after.slice(revision.start, revision.end), true))
     leftEnd = original.end
     rightEnd = revision.end
   }
@@ -187,44 +251,24 @@ function reviewSentencePairs(before, after, generated) {
   return groups
 }
 
-export function reviewChangeGroups(original, revision, previous, generated = false) {
+export function reviewChangeGroups(original, revision, _previous, generated = false) {
+  // AI proposals are assessed as a whole, not as independent word swaps.
+  // Never re-use an earlier partial plan for a newly generated/reordered
+  // proposal. A new comparison must receive fresh decisions.
+  if (generated || uncertainSentenceAlignment(original, revision)) return atomicComparison(original, revision)
   const diff = (before, after) => {
     const paragraphBreak = /((?:\r\n|\r(?!\n)|(?<!\r)\n)(?:[^\S\r\n]*(?:\r\n|\r(?!\n)|(?<!\r)\n))+)/u
     const left = before.split(paragraphBreak)
     const right = after.split(paragraphBreak)
-    if (left.length !== right.length) return reviewComparison(before, after, true)
+    // A sentence can be moved across an existing paragraph break without
+    // changing the document's sentence count or sequence at all. Do not let
+    // the deletion and insertion be decided separately.
+    if (left.length !== right.length || left.some((block,i)=>i%2===0&&sentenceRanges(block).length!==sentenceRanges(right[i]).length)) return atomicComparison(before, after)
     return left.flatMap((block, index) => index % 2
       ? reviewComparison(block, right[index])
-      : reviewSentencePairs(block, right[index], generated))
+      : reviewSentencePairs(block, right[index]))
   }
-  const keepDecision = group => group.decision === 'accepted' || (group.decision === 'pending' && group.parts)
-  if (!previous?.groups.some(keepDecision)) return diff(original, revision)
-
-  const mapOriginal = unchangedRangeMap(previous.original, original)
-  const mapRevision = unchangedRangeMap(previous.revision, revision)
-  const groups = []
-  let originalOffset = 0
-  let revisionOffset = 0
-  let precedingOriginal = 0
-  let precedingRevision = 0
-  for (const group of previous.groups) {
-    const after = group.decision === 'rejected' ? group.before : group.after
-    const originalEnd = originalOffset + group.before.length
-    const revisionEnd = revisionOffset + after.length
-    if (keepDecision(group)) {
-      const beforeRange = mapOriginal(originalOffset, originalEnd)
-      const afterRange = mapRevision(revisionOffset, revisionEnd)
-      if (beforeRange && afterRange && beforeRange.start >= precedingOriginal && afterRange.start >= precedingRevision) {
-        groups.push(...diff(original.slice(precedingOriginal, beforeRange.start), revision.slice(precedingRevision, afterRange.start)), group)
-        precedingOriginal = beforeRange.end
-        precedingRevision = afterRange.end
-      }
-    }
-    originalOffset = originalEnd
-    revisionOffset = revisionEnd
-  }
-  groups.push(...diff(original.slice(precedingOriginal), revision.slice(precedingRevision)))
-  return groups
+  return diff(original, revision)
 }
 
 export function writingNotes(original, revision) {
