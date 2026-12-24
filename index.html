@@ -8,8 +8,8 @@
 <meta name="referrer" content="no-referrer">
 <title>WrittenTrail — Your words, your decisions.</title>
 <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="./styles.css">
-<script type="module" src="./app.mjs"></script>
+<link rel="stylesheet" href="./styles.css?v=20261223-3">
+<script type="module" src="./app.mjs?v=20261223-3"></script>
 </head>
 <body>
 <header class="topbar">
@@ -110,7 +110,7 @@
             <div class="rewrite-actions"><button id="manual-open" class="button primary" type="button" aria-expanded="false" aria-controls="manual-panel">Compare my own revision</button><button id="open-paraphrase" class="button secondary" type="button">Go to Paraphrasing</button></div>
             <div id="review-busy" class="notice neutral" hidden>AI generation is in progress. Return to Paraphrasing to cancel, or wait before starting another comparison.</div>
             <div id="review-status" class="status-line" role="status"></div>
-            <div id="manual-panel" class="manual-panel" hidden><label for="manual-text">Your suggested revision</label><textarea id="manual-text" rows="5" maxlength="32000" placeholder="Paste your revised version here."></textarea><button id="compare-manual" class="button secondary">Compare text</button></div>
+            <div id="manual-panel" class="manual-panel" hidden><label for="manual-text">Your suggested revision</label><textarea id="manual-text" rows="5" maxlength="32000" placeholder="Paste your revised version here."></textarea><p class="fineprint">Unsaved suggested text stays in this open tab. Click Compare text to include the proposal in saved drafts and backups.</p><button id="compare-manual" class="button secondary">Compare text</button></div>
             <div id="revision-empty" class="empty-state slim"><span class="empty-icon diff-icon" aria-hidden="true"><i></i><i></i><i></i></span><h3>Every change is visible</h3><p>Generate a proposal in Paraphrasing, or paste your own revised text above. Nothing changes until you accept it.</p></div>
             <div id="revision-results" hidden>
               <div id="stale-notice" class="notice amber" hidden>The original has changed since this comparison. Your earlier proposal is preserved. <button class="button small secondary" id="rebase">Compare against current draft</button></div>
@@ -164,7 +164,7 @@
           <h2>Protect and recover your work</h2>
           <p>Your drafts and versions are saved in this browser profile, not synced between devices. Export a backup regularly and before clearing browser data or switching devices. Backups are unencrypted files; store them somewhere private.</p>
           <div class="page-actions"><button id="safety-export" class="button primary" type="button">Export workspace backup</button><button id="safety-history" class="button secondary" type="button">Manage drafts &amp; recovery</button></div>
-          <p>In History, remove drafts or recovery copies individually. In Settings, delete writing profiles. Close other WrittenTrail tabs before deleting anything to avoid saving stale copies. Browser site-data removal can affect other projects on this hostname. It does not delete exported files or clipboard contents.</p>
+          <p>In History, remove drafts or recovery copies individually. In Settings, delete writing profiles. Close other WrittenTrail tabs before deleting anything to avoid saving stale copies. If browser data is cleared while a tab is still open, WrittenTrail pauses autosave; export the open work only if needed, then reload. Browser site-data removal can affect other projects on this hostname and does not delete exported files or clipboard contents.</p>
           <div class="page-actions"><button id="safety-profiles" class="button secondary" type="button">Manage writing profiles</button></div>
         </section>
         <section class="panel settings-panel safety-card">
