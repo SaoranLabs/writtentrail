@@ -37,3 +37,4 @@ input[type=text],input[type=password],input:not([type]),textarea,select{border:1
 @media(max-width:380px){.review-summary{gap:5px}.review-summary>div{padding:7px 6px}.panel-bottom .button{padding-inline:8px;font-size:11px}.passage-heading{flex-wrap:wrap}.view-controls{flex-wrap:wrap}}
 .clipboard-fallback{position:fixed;left:-2000px;top:0}
 .manual-warning{margin-top:10px;border-color:var(--amber);background:var(--amber-bg)}.manual-warning summary{font-weight:650;color:var(--amber)}
+.restore-preview{margin-top:14px;align-items:flex-start;flex-direction:column}.restore-preview .fineprint{margin:6px 0;overflow-wrap:anywhere}.restore-preview .page-actions{margin:4px 0}

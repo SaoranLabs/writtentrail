@@ -1,4 +1,4 @@
-import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-1'
+import { reviewChangeGroups, REVIEW_PLAN_VERSION } from './review.mjs?v=20261224-2'
 
 export const MAX_TEXT = 32_000
 export const MAX_DRAFTS = 12
@@ -338,25 +338,78 @@ function makeEnvelope(workspace,expectedVersion) {
   const now=Date.now()
   return {stamp:uid(),version:expectedVersion+1,at:now,workspace}
 }
-export function saveRecoveryOnly(storage,key,tabId,workspace,expectedVersion,{expectedStamp=null}={}) {
-  if(expectedStamp!==null&&storage.getItem(key)===null)return {ok:false,reason:'storage-cleared',journal:null}
-  const journal=key+'.recovery.'+tabId
-  storage.setItem(journal,JSON.stringify(makeEnvelope(workspace,expectedVersion)))
+const clearedResult = () => ({ok:false,reason:'storage-cleared',journal:null})
+function removeExactJournal(storage,journal,serialized) {
+  // Never remove a distinct journal written by a different operation.
+  try{if(storage.getItem(journal)===serialized)storage.removeItem(journal)}catch{}
+}
+function writeRecovery(storage,key,journal,serialized,hadPrimary) {
+  storage.setItem(journal,serialized)
+  // A clear/delete in another tab can occur during the journal write, even
+  // when no shared write is attempted. Do not recreate deleted private text.
+  if(hadPrimary&&storage.getItem(key)===null){
+    removeExactJournal(storage,journal,serialized)
+    return clearedResult()
+  }
   return {ok:true,journal}
+}
+export function saveRecoveryOnly(storage,key,tabId,workspace,expectedVersion,{expectedStamp=null}={}) {
+  const currentRaw=storage.getItem(key),journal=key+'.recovery.'+tabId
+  if(expectedStamp!==null&&currentRaw===null)return clearedResult()
+  return writeRecovery(storage,key,journal,JSON.stringify(makeEnvelope(workspace,expectedVersion)),currentRaw!==null)
+}
+// Explicit recovery only: the caller must have obtained confirmation that an
+// exact backup of the damaged raw record was downloaded. Never authorize an
+// ordinary save, a cleared key, or a changed/valid primary via this pathway.
+export function replaceDamagedPrimary(storage,key,tabId,workspace,expectedRaw) {
+  const currentRaw=storage.getItem(key)
+  if(currentRaw===null)return clearedResult()
+  if(typeof expectedRaw!=='string'||currentRaw!==expectedRaw)return {ok:false,reason:'conflict',journal:null}
+  try{parseStoredEnvelope(expectedRaw,false);return {ok:false,reason:'conflict',journal:null}}catch{}
+  const envelope=makeEnvelope(workspace,0),serialized=JSON.stringify(envelope),journal=key+'.recovery.'+tabId
+  const recorded=writeRecovery(storage,key,journal,serialized,true)
+  if(!recorded.ok)return recorded
+  const nowRaw=storage.getItem(key)
+  if(nowRaw===null){removeExactJournal(storage,journal,serialized);return clearedResult()}
+  if(nowRaw!==expectedRaw)return {ok:false,reason:'conflict',journal}
+  storage.setItem(key,serialized)
+  const committed=storage.getItem(key)
+  if(committed===null){removeExactJournal(storage,journal,serialized);return clearedResult()}
+  if(committed!==serialized)return {ok:false,reason:'conflict',journal}
+  return {ok:true,stamp:envelope.stamp,version:envelope.version,at:envelope.at,journal}
+}
+// A clean tab may prune only its own exact redundant journal inside the
+// shared Web Lock. Never delete other tabs' journals or unique work.
+export function pruneOwnMatchingJournal(storage,key,tabId,{exclusive=false}={}) {
+  if(!exclusive)return false
+  const journal=key+'.recovery.'+tabId
+  try{
+    const raw=storage.getItem(key)
+    if(raw===null||storage.getItem(journal)!==raw)return false
+    parseStoredEnvelope(raw,false)
+    if(storage.getItem(key)!==raw||storage.getItem(journal)!==raw)return false
+    storage.removeItem(journal)
+    const currentRaw=storage.getItem(key)
+    if(currentRaw===raw)return storage.getItem(journal)===null
+    // A legacy writer might not hold the lock. If we observe such a race,
+    // retain the now-unique old data unless storage was deliberately cleared.
+    if(currentRaw!==null&&storage.getItem(journal)===null)writeRecovery(storage,key,journal,raw,true)
+  }catch{}
+  return false
 }
 export function saveWorkspace(storage,key,tabId,workspace,expectedStamp,expectedVersion,{exclusive=false}={}) {
   const envelope=makeEnvelope(workspace,expectedVersion)
   const serialized=JSON.stringify(envelope)
   const journal=key+'.recovery.'+tabId
   const currentRaw=storage.getItem(key)
-  if(currentRaw===null&&expectedStamp!==null)return {ok:false,reason:'storage-cleared',journal:null}
+  if(currentRaw===null&&expectedStamp!==null)return clearedResult()
   let current
   // The save path only needs the verified envelope metadata. Do not re-run
   // every saved text comparison on each keystroke merely to check a stamp.
-  try{current=parseStoredEnvelope(currentRaw,false)}catch{storage.setItem(journal,serialized);return {ok:false,reason:'conflict',journal}}
+  try{current=parseStoredEnvelope(currentRaw,false)}catch{const recorded=writeRecovery(storage,key,journal,serialized,currentRaw!==null);return recorded.ok?{ok:false,reason:'conflict',journal}:recorded}
   if((current?.stamp??null)!==expectedStamp||(current?.version??0)!==expectedVersion) {
-    storage.setItem(journal,serialized)
-    return {ok:false,reason:'conflict',journal}
+    const recorded=writeRecovery(storage,key,journal,serialized,currentRaw!==null)
+    return recorded.ok?{ok:false,reason:'conflict',journal}:recorded
   }
   if(exclusive) {
     // All shared writes MUST use the same exclusive lock to take this path.
@@ -366,21 +419,22 @@ export function saveWorkspace(storage,key,tabId,workspace,expectedStamp,expected
     try{storage.setItem(key,serialized)}catch(error){
       // If the shared write fails, try to leave the unsaved work recoverable.
       // Never delete previous unique recovery material to make quota space.
-      try{storage.setItem(journal,serialized)}catch{}
+      try{writeRecovery(storage,key,journal,serialized,currentRaw!==null)}catch{}
       throw error
     }
   }else {
     // Without an exclusive lock, always retain a separate journal in case a
     // concurrent writer replaces the shared copy after our stamp check.
-    storage.setItem(journal,serialized)
+    const recorded=writeRecovery(storage,key,journal,serialized,currentRaw!==null)
+    if(!recorded.ok)return recorded
     // A competing legacy tab can commit while the potentially large recovery
     // record is being written. Check again before replacing shared storage.
     // There is still no atomic compare-and-set without Web Locks; retain this
     // tab's distinct journal to recover from a later overwrite.
     const nowRaw=storage.getItem(key)
     if(nowRaw===null&&currentRaw!==null){
-      try{if(storage.getItem(journal)===serialized)storage.removeItem(journal)}catch{}
-      return {ok:false,reason:'storage-cleared',journal:null}
+      removeExactJournal(storage,journal,serialized)
+      return clearedResult()
     }
     if(nowRaw!==currentRaw)return {ok:false,reason:'conflict',journal}
     storage.setItem(key,serialized)
@@ -388,9 +442,9 @@ export function saveWorkspace(storage,key,tabId,workspace,expectedStamp,expected
   // Exact-byte verification also catches a write with the same stamp but
   // different contents, without re-parsing a large workspace a second time.
   const committed=storage.getItem(key)
-  if(committed===null&&expectedStamp!==null)return {ok:false,reason:'storage-cleared',journal:exclusive?null:journal}
+  if(committed===null){removeExactJournal(storage,journal,serialized);return clearedResult()}
   if(committed!==serialized){
-    if(exclusive)storage.setItem(journal,serialized)
+    if(exclusive){const recorded=writeRecovery(storage,key,journal,serialized,true);if(!recorded.ok)return recorded}
     return {ok:false,reason:'conflict',journal}
   }
   // Keep this tab's journal until a clean close/new load so concurrent writes

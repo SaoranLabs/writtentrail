@@ -1,11 +1,11 @@
-import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-1'
-import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-1'
-import { checkFidelity } from './fidelity.mjs?v=20261224-1'
-import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-1'
-import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-1'
+import { reviewText, reviewHighlights } from './antonio.mjs?v=20261224-2'
+import { wordCount, rewriteChangePercent } from './review.mjs?v=20261224-2'
+import { checkFidelity } from './fidelity.mjs?v=20261224-2'
+import { LOCAL_LIMITS } from './local-ai.mjs?v=20261224-2'
+import { exactSelection, applyPassage, preflightPassage } from './passage.mjs?v=20261224-2'
 import { MAX_TEXT, MODES, uid, defaultWorkspace, validateImportedWorkspace, addDraft, removeDraft, updateDraft, checkpoint,
   restoreVersion, withProposal, comparison, decide, decideAll, allReviewed, workspaceKey, loadWorkspace,
-  saveWorkspace, saveRecoveryOnly, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-1'
+  saveWorkspace, saveRecoveryOnly, replaceDamagedPrimary, pruneOwnMatchingJournal, recoveryKeys, unreadableWorkspaceRecords, mergeBackup, restoreBackup, serializeWorkspaceBackup, MAX_BACKUP_BYTES, MAX_HISTORY } from './workspace.mjs?v=20261224-2'
 
 const $=id=>document.getElementById(id)
 const $$=selector=>Array.from(document.querySelectorAll(selector))
@@ -26,7 +26,7 @@ let toastTimer,metricCache=null,manualGuardCache=null
 let storagePaused=false,damagedStorage=false,legacyRaw=null
 const manualBuffers=new Map()
 const passageSelections=new Map(), contextChoices=new Map()
-let backupMode='copies', contextLimit=25
+let backupMode='copies', contextLimit=25, backupReadId=0, pendingRestore=null
 let localAI=null,localStatusPending=false
 const authSignalKey='writtentrail.web.auth-event.v1'
 function broadcastAuth(userId){try{window.localStorage.setItem(authSignalKey,JSON.stringify({userId,stamp:uid()}))}catch{}}
@@ -53,14 +53,14 @@ function getStorage(){try{const s=window.localStorage;s.length;return s}catch{re
 function refreshRecoveryNotice(){
   try{
     if(storage&&key&&recoveryKeys(storage,key,{metadataOnly:true}).some(journal=>journal.stamp!==stamp)){
-      alertWorkspace('Recovered copies are available in History if a previous tab was interrupted.')
+      alertWorkspace('Other saved recovery copies are available in History. Export unique copies before removing them.')
     }else if(legacyRaw)alertWorkspace('The comparison engine was updated. Original text and proposals are preserved; previous incompatible decisions need review. Download the pre-update browser record in History if needed.')
     else setHidden('workspace-alert',true)
   }catch{alertWorkspace('Your workspace was saved, but recovery records could not be checked. Export a backup before closing.')}
 }
 function pauseAfterStorageDeletion(){
   if(storagePaused||!workspace)return
-  storagePaused=true;const wasRunning=!!request;request?.controller.abort();userEpoch++;request=null;saveTask=null
+  cancelRestore();storagePaused=true;const wasRunning=!!request;request?.controller.abort();userEpoch++;request=null;saveTask=null
   if(wasRunning)requestStatus('Request stopped because browser storage was cleared. Your open draft is unchanged.',true)
   conflict=true;dirty=true
   status('Storage cleared — saving paused','error')
@@ -89,6 +89,7 @@ function saveNow(){
   }catch(e){status('Not saved','error');alertWorkspace('Your work is still open, but browser storage could not save it. Export a backup now before closing.')}
 }
 function scheduleSave(){
+  if(pendingRestore)cancelRestore('The open workspace changed. Select the backup again before restoring.')
   dirty=true
   if(storagePaused)return
   if(conflict){saveNow();return}
@@ -103,8 +104,19 @@ window.addEventListener('beforeunload',event=>{
     event.preventDefault();event.returnValue=''
   }
 })
-window.addEventListener('pagehide',()=>{
-  if(!dirty||!workspace||storagePaused)return
+window.addEventListener('pagehide',event=>{
+  if(!workspace||storagePaused)return
+  if(!dirty){
+    // Only a clean, departing tab can relinquish its matching journal;
+    // retain all unique recovery data and do not prune absent a Web Lock.
+    if(!event.persisted&&navigator.locks?.request&&storage&&key&&!conflict){
+      const storageRef=storage,keyRef=key,expected=stamp
+      navigator.locks.request(keyRef,{mode:'exclusive',ifAvailable:true},lock=>{
+        if(lock&&expected===stamp&&!dirty&&!conflict&&!storagePaused)pruneOwnMatchingJournal(storageRef,keyRef,tabId,{exclusive:true})
+      }).catch(()=>{})
+    }
+    return
+  }
   if(navigator.locks?.request&&saveTask){
     try{if(storage&&key&&(stamp===null||storage.getItem(key)!==null))saveRecoveryOnly(storage,key,tabId,workspace,version,{expectedStamp:stamp})}catch{}
   }else saveNow()
@@ -120,13 +132,13 @@ window.addEventListener('storage',event=>{
   }
   if(event.key===key&&workspace&&!storagePaused){
     try{const latest=loadWorkspace(storage,key);if(latest.stamp!==stamp){
-      conflict=true;dirty=true;saveNow();status('Other tab edited','error')
+      cancelRestore();conflict=true;dirty=true;saveNow();status('Other tab edited','error')
       alertWorkspace('Another tab changed this workspace. This tab keeps its own copy; export it before loading the saved version in History.')
-    }}catch{status('Storage changed','error')}
+    }}catch{cancelRestore();status('Storage changed','error')}
   }
 })
 function clearPrivateUI(){
-  manualBuffers.clear();passageSelections.clear();contextChoices.clear()
+  cancelRestore();manualBuffers.clear();passageSelections.clear();contextChoices.clear()
   for(const id of ['original','manual-text','profile-edit-id','profile-name','profile-text','purpose','preserve'])$(id).value=''
   for(const id of ['check-highlight','criteria-list','diff-output','change-list','review-meta','history-list','history-drafts','profile-list','recovery-list','draft-select','profile','privacy-summary','request-status','review-status','check-freshness','highlight-label'])$(id).replaceChildren()
   for(const id of ['check-results','revision-results','workspace-alert'])setHidden(id,true)
@@ -146,7 +158,7 @@ function loadForUser(user){
         if(saved?.drafts?.some(d=>d.reviewPlanVersion!==workspace.drafts.find(x=>x.id===d.id)?.reviewPlanVersion||d.history?.some(h=>h.reviewPlanVersion===undefined)))legacyRaw=raw
       }catch{}
       if(legacyRaw)alertWorkspace('Updated review rules require fresh decisions on earlier proposals. Your original text and proposals are preserved. The pre-update browser record is available in History.')
-      else if(journals.length)alertWorkspace('Recovered copies are available in History if a previous tab was interrupted.')
+      else if(journals.length)alertWorkspace('Other saved recovery copies are available in History. Export unique copies before removing them.')
       else setHidden('workspace-alert',true)
     }else{status('Not saved','error');alertWorkspace('Browser storage is unavailable. Export backups to avoid losing your work.')}
   }catch(e){workspace=defaultWorkspace();conflict=true;damagedStorage=true;status('Recovery needed','error');alertWorkspace('The saved workspace could not be read. Do not overwrite it; see History recovery and export the current draft.')}
@@ -196,6 +208,7 @@ $('sign-out').addEventListener('click',async()=>{
   if(session?.mode==='hosted')broadcastAuth(null);$('sign-out').disabled=false;workspace=null;session=null;key=null;checkRun=null;request=null;clearPrivateUI();showGate('Signed out. To reopen your local drafts, use your invitation code on this device.')
 })
 function goPage(page){
+  if(page!=='history'&&currentPage==='history')cancelRestore()
   currentPage=page
   for(const id of ['workspace','history','settings','safety']){setHidden(id+'-page',page!==id);$('nav-'+id).classList.toggle('active',page===id);$('nav-'+id).setAttribute('aria-current',page===id?'page':'false')}
   if(page==='history')renderHistory()
@@ -304,7 +317,7 @@ async function copyText(text){
 }
 $('copy-original').addEventListener('click',()=>copyText(active().original))
 function download(text,name,mime='text/plain;charset=utf-8'){
-  const url=URL.createObjectURL(new Blob([text],{type:mime}));const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000)
+  const url=URL.createObjectURL(new Blob([text],{type:mime}));const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);try{a.click()}finally{a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000)}
 }
 function backupDownload(w=workspace,draftId=null){
   try{download(serializeWorkspaceBackup(w,draftId?{draftId}:{}),'WrittenTrail-backup-'+(draftId?'draft-':'')+new Date().toISOString().slice(0,10)+'.json','application/json');return true}
@@ -411,7 +424,7 @@ async function refreshLocalAI(){
   localStatusPending=true
   renderAI()
   try{
-    localAI??=await import('./local-ai.mjs?v=20261224-1')
+    localAI??=await import('./local-ai.mjs?v=20261224-2')
     const availability=await localAI.getLocalAIStatus()
     if(!availability||typeof availability.available!=='boolean'||typeof availability.message!=='string')throw Error('Invalid status')
     session.ai=availability
@@ -549,7 +562,7 @@ function renderRevision(){
   if(!metricCache||metricCache.basis!==originalMetric||metricCache.proposal!==proposalMetric)metricCache={basis:originalMetric,proposal:proposalMetric,percent:rewriteChangePercent(originalMetric,proposalMetric)}
   const actual=metricCache.percent
   const formatted=value=>value===null?'not measured (use shorter passages)':value+'%'
-  const p=node('p');p.append(node('strong','',d.proposalKind==='ai'?'AI-assisted proposal':'Manual comparison'),document.createTextNode(amount?(' · Target '+amount.target+'% · Measured '+formatted(actual)+(scope?' (passage)':'')):(' · Measured wording change '+formatted(actual))));meta.append(p)
+  const p=node('p');p.append(node('strong','',d.proposalKind==='ai'?(amount?.target===0&&d.proposal===d.basis?'Original retained (no AI)':'AI-assisted proposal'):'Manual comparison'),document.createTextNode(amount?(' · Target '+amount.target+'% · Measured '+formatted(actual)+(scope?' (passage)':'')):(' · Measured wording change '+formatted(actual))));meta.append(p)
   if(actual===0&&originalMetric!==proposalMetric)meta.append(node('p','','0% word change does not mean identical text; review punctuation, capitalization or formatting differences.'))
   if(amount&&amount.status==='outside-target')meta.append(node('p','', 'Target not reached. Meaning and protected details take priority.'))
   if(d.proposalKind==='ai'&&r.count>0)meta.append(node('p','', 'Dependent generated edits are reviewed together to prevent inconsistent combinations.'))
@@ -557,7 +570,7 @@ function renderRevision(){
     const acceptedMetric=r.final===d.proposal?actual:r.final===d.basis?0:scope?null:rewriteChangePercent(d.basis,r.final)
     meta.append(node('p','metric-result','Accepted wording change'+(scope?' (passage)':'')+': '+formatted(acceptedMetric)))
   }
-  if(d.proposalKind==='ai'){meta.append(node('p','',d.review?.semantic?.status==='checked'?'Meaning comparison completed; verify the proposed wording yourself.':d.proposal===d.basis?'The text is unchanged.':'Earlier verification is unavailable or no longer compatible. Re-review the proposed wording yourself.'));if(d.review?.semantic?.note)meta.append(node('p','',d.review.semantic.note))}
+  if(d.proposalKind==='ai'){meta.append(node('p','',d.review?.semantic?.status==='checked'?'Meaning comparison completed; verify the proposed wording yourself.':d.proposal===d.basis?'The text is unchanged.':'Earlier verification is unavailable or no longer compatible. Re-review the proposed wording yourself.'));if(d.review?.semantic?.note&&d.review.semantic.note!=='The text is unchanged.')meta.append(node('p','',d.review.semantic.note))}
   for(const warning of d.review?.warnings??[])meta.append(node('p','',warning))
   if(d.proposalKind==='manual'&&!r.stale){
     const inspected=r.pending?d.proposal:r.final,terms=d.options.preserveTerms
@@ -625,7 +638,7 @@ function renderHistory(){
     recovery.append(listItem(record.primary?'Damaged browser record':'Damaged recovery copy','Preserve this raw saved record for recovery. It is not a normal workspace backup.',[btn('Download raw record',()=>download(record.raw,'WrittenTrail-recovery-record.json','application/json'))]))
   }}catch{}
   if(conflict){
-    recovery.append(listItem(storagePaused?'Storage cleared — reload workspace':'Reload shared workspace',storagePaused?'Autosave is paused. Export your open work first, then reload.':'Export this tab’s copy first to reload the other saved workspace.',[btn('Export this copy',()=>backupDownload()),btn('Reload',()=>{
+    recovery.append(listItem(damagedStorage?'Damaged workspace — restore a backup':storagePaused?'Storage cleared — reload workspace':'Reload shared workspace',damagedStorage?'Download the damaged record and use Restore workspace with a valid backup. Your open draft is not saved until recovery completes.':storagePaused?'Autosave is paused. Export your open work first, then reload.':'Export this tab’s copy first to reload the other saved workspace.',[btn('Export this copy',()=>backupDownload()),btn('Reload',()=>{
       if(!confirm('After exporting this tab’s copy, reload the shared workspace?'))return
       request?.controller.abort();request=null;userEpoch++;saveTask=null;loadForUser(session.user);renderWorkspace();renderSettings();renderHistory()
     })]))
@@ -637,22 +650,100 @@ function renderHistory(){
   }catch{recovery.append(node('p','muted','Recovery records could not be read.'))}
 }
 $('recover-button').addEventListener('click',()=>goPage('history'))
-$('import-backup').addEventListener('click',()=>{backupMode='copies';$('backup-file').click()})
-$('restore-backup').addEventListener('click',()=>{backupMode='restore';$('backup-file').click()})
+function cancelRestore(message=''){
+  backupReadId++;pendingRestore=null;setHidden('restore-preview',true)
+  $('restore-commit').disabled=true
+  if(message)toast(message)
+}
+function renderRestorePreview(){
+  const p=pendingRestore
+  setHidden('restore-preview',!p)
+  if(!p)return
+  $('restore-title').textContent='Restore '+p.next.drafts.length+' draft(s) from '+p.name
+  $('restore-summary').textContent='This replaces the open workspace, including current drafts, versions, writing profiles and settings. Imported AI proposals and incompatible decisions need fresh manual review.'
+  setHidden('restore-export-raw',p.damagedRaw===null)
+  $('restore-export-raw').disabled=p.rawDownloaded||p.committing
+  $('restore-export-open').disabled=p.exportedWorkspace===workspace||p.committing
+  $('restore-cancel').disabled=p.committing
+  const ready=p.exportedWorkspace===workspace&&(p.damagedRaw===null||p.rawDownloaded)
+  $('restore-commit').disabled=!ready||p.committing
+  $('restore-status').textContent=p.committing?'Saving the validated backup…':ready?'Verify the downloaded backup file(s) before continuing. Your current work has not been replaced.':p.damagedRaw!==null?'Download both the current workspace and the damaged browser record before restoring.':'Download your current workspace first, then verify that the backup file exists before restoring.'
+}
+function beginBackup(mode){
+  cancelRestore();backupMode=mode;$('backup-file').click()
+}
+$('import-backup').addEventListener('click',()=>beginBackup('copies'))
+$('restore-backup').addEventListener('click',()=>beginBackup('restore'))
+$('restore-cancel').addEventListener('click',()=>cancelRestore())
+$('restore-export-open').addEventListener('click',()=>{
+  const p=pendingRestore
+  if(!p||p.committing)return
+  if(backupDownload(workspace)){p.exportedWorkspace=workspace;renderRestorePreview()}
+})
+$('restore-export-raw').addEventListener('click',()=>{
+  const p=pendingRestore
+  if(!p||p.committing||p.damagedRaw===null)return
+  try{download(p.damagedRaw,'WrittenTrail-recovery-record.json','application/json');p.rawDownloaded=true;renderRestorePreview()}
+  catch(e){toast('Damaged record could not be exported. '+e.message)}
+})
+$('restore-commit').addEventListener('click',async()=>{
+  const p=pendingRestore
+  if(!p||p.committing||p.exportedWorkspace!==workspace||p.epoch!==userEpoch||(p.damagedRaw!==null&&!p.rawDownloaded))return
+  if(storagePaused||!storage||!key||(conflict&&p.damagedRaw===null)){cancelRestore('Resolve the storage problem in History before restoring. Your open work is unchanged.');return}
+  if(!confirm('Have you verified the downloaded backup file(s)? Restore the selected workspace now?'))return
+  p.committing=true;renderRestorePreview()
+  const commit=()=>{
+    if(pendingRestore!==p||p.epoch!==userEpoch||p.exportedWorkspace!==workspace||storagePaused)return
+    let persisted=false
+    try{
+      const saved=p.damagedRaw!==null?replaceDamagedPrimary(storage,key,tabId,p.next,p.damagedRaw):saveWorkspace(storage,key,tabId,p.next,stamp,version)
+      if(!saved.ok){
+        if(saved.reason==='storage-cleared')pauseAfterStorageDeletion()
+        else{conflict=true;dirty=true;status('Conflict — backup needed','error');alertWorkspace('The saved record changed during restoration. Your open work has not been replaced. Export it and reload before retrying.')}
+        cancelRestore();renderHistory();toast('Restore did not save; the open workspace is unchanged.');return
+      }
+      // Replace the in-memory document only after the new shared record has
+      // been written and checked. Pending requests cannot target the new drafts.
+      request?.controller.abort();request=null;userEpoch++;saveTask=null
+      workspace=p.next;stamp=saved.stamp;version=saved.version;dirty=false;conflict=false;damagedStorage=false;storagePaused=false;persisted=true
+      checkRun=null;decisionUndo=[];passageSelections.clear();contextChoices.clear();manualBuffers.clear();legacyRaw=null
+      cancelRestore();status(offline?'Saved in preview':'Saved locally');refreshRecoveryNotice()
+      applyAppearance();renderWorkspace();renderHistory();renderSettings();savedNotice('Workspace restored; re-review imported proposals')
+    }catch(e){
+      // Do not report that nothing was changed if only the post-save UI failed.
+      cancelRestore()
+      if(persisted){alertWorkspace('The backup was restored and saved, but the interface could not refresh. Reload to view the saved workspace.');toast('Restore saved. Reload to refresh.');return}
+      alertWorkspace('The backup could not be saved. Your open workspace is unchanged. Export it before clearing storage.');renderHistory();toast('Restore failed. '+e.message)
+    }
+  }
+  try{
+    if(navigator.locks?.request)await navigator.locks.request(key,{mode:'exclusive'},commit)
+    else commit()
+  }catch(e){if(pendingRestore===p){cancelRestore();toast('Restore failed. Browser storage lock unavailable. Your open work is unchanged.')}}
+})
 $('backup-file').addEventListener('change',async()=>{
-  const file=$('backup-file').files?.[0],epoch=userEpoch,mode=backupMode;$('backup-file').value='';if(!file)return
+  const file=$('backup-file').files?.[0],epoch=userEpoch,mode=backupMode,readId=++backupReadId,previous=workspace;$('backup-file').value='';if(!file)return
   try{
     if(file.size>MAX_BACKUP_BYTES)throw Error('This backup exceeds the 32 MiB import limit. Use separate draft backup files.')
-    const parsed=JSON.parse(await file.text());if(epoch!==userEpoch||!workspace)return;const valid=validateImportedWorkspace(parsed)
-    const previous=workspace
-    const next=mode==='restore'?restoreBackup(parsed):mergeBackup(workspace,parsed)
+    const parsed=JSON.parse(await file.text())
+    if(epoch!==userEpoch||readId!==backupReadId||!workspace||workspace!==previous||currentPage!=='history')return
+    const valid=validateImportedWorkspace(parsed)
     if(mode==='restore'){
-      if(!confirm('Restore this entire workspace ('+valid.drafts.length+' drafts)? This replaces the currently open workspace and any unsent manual suggestion. Re-review imported AI proposals and incompatible decisions. Download a backup of the current workspace first?'))return
-      if(!backupDownload(previous))return
-      if(!confirm('Verify that the current workspace backup downloaded successfully. Restore the imported workspace now?'))return
-    }else if(!confirm('Import '+valid.drafts.length+' draft(s) from this trusted backup as separate drafts? Your current work is not overwritten. Imported AI proposals and incompatible comparison decisions require fresh manual review.'))return
-    workspace=next;checkRun=null;decisionUndo=[];passageSelections.clear();contextChoices.clear();if(mode==='restore'){manualBuffers.clear();legacyRaw=null;}scheduleSave();applyAppearance();renderWorkspace();renderHistory();renderSettings();savedNotice(mode==='restore'?'Workspace restored; re-review imported proposals':'Backup imported as copies; re-review imported proposals')
-  }catch(e){toast('Import failed. '+e.message)}
+      if(!storage||!key||storagePaused||(conflict&&!damagedStorage))throw Error('Resolve the browser storage problem in History before restoring. Your open work is unchanged.')
+      if([...manualBuffers].some(([id,value])=>value.trim()&&value!==workspace.drafts.find(d=>d.id===id)?.proposal))throw Error('Compare or clear unsent manual suggestions before restoring so they can be included in your backup.')
+      let damagedRaw=null
+      if(damagedStorage){
+        const record=unreadableWorkspaceRecords(storage,key).find(r=>r.primary)
+        if(!record)throw Error('The damaged record changed. Reload the saved workspace before restoring.')
+        damagedRaw=record.raw
+      }
+      pendingRestore={next:restoreBackup(parsed),name:file.name||'backup',epoch,exportedWorkspace:null,damagedRaw,rawDownloaded:false,committing:false}
+      renderRestorePreview();$('restore-preview').scrollIntoView({block:'nearest'});return
+    }
+    const next=mergeBackup(workspace,parsed)
+    if(!confirm('Import '+valid.drafts.length+' draft(s) from this trusted backup as separate drafts? Your current work is not overwritten. Imported AI proposals and incompatible comparison decisions require fresh manual review.'))return
+    workspace=next;checkRun=null;decisionUndo=[];passageSelections.clear();contextChoices.clear();scheduleSave();applyAppearance();renderWorkspace();renderHistory();renderSettings();savedNotice('Backup imported as copies; re-review imported proposals')
+  }catch(e){if(epoch===userEpoch&&readId===backupReadId)toast('Import failed. '+e.message)}
 })
 function applyAppearance(){
   const pref=workspace?.settings.theme||'system'

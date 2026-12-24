@@ -1,6 +1,6 @@
-import { checkFidelity, protectedLiterals, preserveTermList, exactTermPattern, keywordChanges } from './fidelity.mjs?v=20261224-1'
-import { rewriteInstructions, normalizeRewriteAmount } from './instructions.mjs?v=20261224-1'
-import { rewriteChangeMetrics } from './review.mjs?v=20261224-1'
+import { checkFidelity, protectedLiterals, preserveTermList, exactTermPattern, keywordChanges } from './fidelity.mjs?v=20261224-2'
+import { rewriteInstructions, normalizeRewriteAmount } from './instructions.mjs?v=20261224-2'
+import { rewriteChangeMetrics } from './review.mjs?v=20261224-2'
 
 // Chrome's actual built-in Prompt API; no network model, embedded key or
 // simulation. The first create() is invoked synchronously from a user click.
